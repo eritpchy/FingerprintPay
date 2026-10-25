@@ -19,6 +19,14 @@ manager() {
     *KernelSU*|*SukiSU*) ksu_binary >/dev/null && { printf KernelSU; return; };;
     *MAGISK*|*Magisk*) command -v magisk >/dev/null 2>&1 && { printf Magisk; return; };;
   esac
+  if installer=$(ksu_binary); then
+    output=$(timeout -s KILL 2 "$installer" debug version 2>/dev/null) || output=''
+    kernel=$(printf '%s\n' "$output" | sed -n 's/^Kernel Version: *//p')
+    case "$kernel" in
+      ''|*[!0-9]*) ;;
+      *) if [ "${#kernel}" -le 9 ] && [ "$kernel" -gt 0 ]; then printf KernelSU; return; fi;;
+    esac
+  fi
   printf unknown
 }
 fetch() {

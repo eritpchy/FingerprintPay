@@ -28,7 +28,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 public final class ModuleInstaller {
-    private static final String[] ZIP_MANAGERS = {"me.weishu.kernelsu", "com.rifsxd.ksunext"};
+    static final String[] ZIP_MANAGERS = {"me.weishu.kernelsu", "com.rifsxd.ksunext", "com.sukisu.ultra"};
     private ModuleInstaller() {}
 
     public static boolean isAvailable(Context context) {

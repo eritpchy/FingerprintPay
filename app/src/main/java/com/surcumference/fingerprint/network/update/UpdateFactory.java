@@ -30,6 +30,10 @@ import com.surcumference.fingerprint.view.UpdateInfoView;
 
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -135,7 +139,9 @@ public class UpdateFactory {
     }
 
     private static void openRootManager(Context context) {
-        String[] managers = {"com.topjohnwu.magisk", "me.weishu.kernelsu", "com.rifsxd.ksunext", "me.bmax.apatch"};
+        List<String> managers = new ArrayList<>(Arrays.asList("com.topjohnwu.magisk", "io.github.huskydg.magisk"));
+        Collections.addAll(managers, ModuleInstaller.ZIP_MANAGERS);
+        managers.add(APatchModuleInstaller.PACKAGE);
         for (String manager : managers) {
             Intent launch = context.getPackageManager().getLaunchIntentForPackage(manager);
             if (launch != null) {

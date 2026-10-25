@@ -14,8 +14,10 @@
         <package android:name="com.tencent.mobileqq"/>
         <package android:name="com.unionpay"/>
         <package android:name="com.topjohnwu.magisk"/>
+        <package android:name="io.github.huskydg.magisk"/>
         <package android:name="me.weishu.kernelsu"/>
         <package android:name="com.rifsxd.ksunext"/>
+        <package android:name="com.sukisu.ultra"/>
         <package android:name="me.bmax.apatch"/>
     </queries>
 
