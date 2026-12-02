@@ -232,13 +232,8 @@ public final class XposedConfigSnapshot {
         JSONObject settings = document.getJSONObject("apps").optJSONObject(pkg);
         if (settings == null) settings = ConfigContract.defaults();
         JSONObject globals = document.getJSONObject("globals");
-        if ("credential".equals(request.getString("op"))) {
-            if (!settings.optBoolean("scope") || !settings.optBoolean("switch_on1") || !settings.optBoolean("hasPassword")
-                    || settings.optBoolean("requiresReentry") || !globals.optBoolean("license_agree")
-                    || request.getLong("credentialVersion") != settings.optLong("credentialVersion") || !settings.has("secret"))
-                throw new SecurityException("Password changed or payment disabled");
-            return new JSONObject().put("ok", true).put("record", new JSONObject(settings.getJSONObject("secret").toString()));
-        }
+        if ("credential".equals(request.getString("op")))
+            return ConfigContract.credential(settings, globals, request.getLong("credentialVersion"));
         if (!"read".equals(request.getString("op"))) throw new SecurityException("Runtime configuration is read-only");
         JSONObject visible = new JSONObject(settings.toString()); visible.remove("secret"); visible.remove("legacySecret");
         return new JSONObject().put("ok", true).put("revision", document.getLong("revision"))

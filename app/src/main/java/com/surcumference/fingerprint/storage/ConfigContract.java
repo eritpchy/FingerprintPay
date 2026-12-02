@@ -34,6 +34,13 @@ public final class ConfigContract {
                 || !record.getString("data").matches("[0-9a-f]{34,2080}") || record.getString("data").length() % 2 != 0)
             throw new IllegalArgumentException("Invalid password record");
     }
+    static JSONObject credential(JSONObject settings, JSONObject globals, long version) throws Exception {
+        if (!settings.optBoolean("scope") || !settings.optBoolean("switch_on1") || !settings.optBoolean("hasPassword")
+                || settings.optBoolean("requiresReentry") || !globals.optBoolean("license_agree")
+                || version != settings.optLong("credentialVersion") || settings.optJSONObject("secret") == null)
+            throw new SecurityException("Password changed or payment disabled");
+        return new JSONObject().put("ok", true).put("record", new JSONObject(settings.getJSONObject("secret").toString()));
+    }
     public static boolean global(String key) {
         return "show_icon".equals(key) || "license_agree".equals(key) || "auto_update".equals(key)
                 || "skip_xposed".equals(key) || "skip_zygisk".equals(key);

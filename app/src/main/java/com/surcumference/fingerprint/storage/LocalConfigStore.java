@@ -105,11 +105,7 @@ public final class LocalConfigStore implements ConfigStore {
                 return new JSONObject().put("ok", true);
             }
             if ("claimPassword".equals(op)) return new JSONObject().put("ok", true).put("password", pending.claim(pkg, request.getString("id"), version));
-            if ("credential".equals(op)) {
-                if (!settings.optBoolean("scope") || !settings.optBoolean("switch_on1") || !globals.optBoolean("license_agree")
-                        || request.getLong("credentialVersion") != version || !settings.has("secret")) throw new SecurityException("Password changed or payment disabled");
-                return new JSONObject().put("ok", true).put("record", settings.getJSONObject("secret"));
-            }
+            if ("credential".equals(op)) return ConfigContract.credential(settings, globals, request.getLong("credentialVersion"));
             if (!"read".equals(op)) {
                 if (request.getLong("revision") != revision) throw new IllegalStateException("Configuration changed; refresh and retry");
                 if ("patch".equals(op)) {

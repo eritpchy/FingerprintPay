@@ -86,7 +86,8 @@ public final class FrameworkSettings {
         for (String pkg : ConfigContract.PACKAGES) {
             JSONObject source = document.getJSONObject("apps").optJSONObject(pkg);
             JSONObject settings = source == null ? ConfigContract.defaults() : new JSONObject(source.toString());
-            settings.remove("secret");
+            try { ConfigContract.credential(settings, document.getJSONObject("globals"), settings.optLong("credentialVersion")); }
+            catch (SecurityException disabled) { settings.remove("secret"); }
             settings.remove("legacySecret");
             JSONObject record = new JSONObject().put("settings",settings).put("revision",revision)
                     .put("package",pkg).put("boot",publishedBoot).put("user",Process.myUid()/100000).put("ok",true)
@@ -110,15 +111,15 @@ public final class FrameworkSettings {
         if (!ConfigContract.PACKAGES.contains(pkg) || !pkg.equals(request.optString("package"))
                 || request.optInt("user",Process.myUid()/100000) != Process.myUid()/100000)
             throw new SecurityException("Wrong settings owner");
-        if (!"read".equals(op) && !"sensorProperties".equals(op)
+        if (!"read".equals(op) && !"credential".equals(op) && !"sensorProperties".equals(op)
                 && !"pendingPassword".equals(op) && !"pendingDonation".equals(op)) return null;
         SharedPreferences prefs = reader.settings(group(pkg));
         String raw = prefs.getString("record",null);
         if (raw == null) return null;
         JSONObject record = new JSONObject(raw);
-        if (record.optInt("boot", -1) < 0 || record.getInt("boot") != boot(c)) return null;
-        try (DataInputStream in = new DataInputStream(new ParcelFileDescriptor.AutoCloseInputStream(reader.open(FENCE)))) {
-            if (in.readLong() != record.getLong("revision")) return null;
+        if (!current(record.getLong("revision"))) {
+            if ("credential".equals(op)) throw new SecurityException("Framework credential revoked or not synchronized");
+            return null;
         }
         if (!pkg.equals(record.getString("package")) || record.getInt("user") != Process.myUid()/100000)
             throw new SecurityException("Incorrect framework settings");
@@ -127,6 +128,16 @@ public final class FrameworkSettings {
             return remaining > 0 && remaining <= 120000 ? null : new JSONObject().put("ok",true).put("pending",new JSONObject());
         }
         if ("sensorProperties".equals(op)) return SensorProperties.fromSnapshot(c,record.getJSONObject("sensorProperties"));
+        if ("credential".equals(op)) {
+            JSONObject result = ConfigContract.credential(record.getJSONObject("settings"), record.getJSONObject("globals"),
+                    request.getLong("credentialVersion"));
+            if (!current(record.getLong("revision"))) throw new SecurityException("Framework credential changed while reading");
+            android.util.Log.i("FingerprintPay", "Remote credential " + pkg + " revision " + record.getLong("revision")
+                    + " version " + request.getLong("credentialVersion"));
+            return result;
+        }
+        record.getJSONObject("settings").remove("secret");
+        record.getJSONObject("settings").remove("legacySecret");
         record.remove("sensorProperties");
         if (logged != record.getLong("revision")) {
             logged = record.getLong("revision");
@@ -134,6 +145,12 @@ public final class FrameworkSettings {
                     + " hideDialog " + record.getJSONObject("settings").optBoolean("hide_fingerprint_dialog"));
         }
         return record;
+    }
+    private static boolean current(long revision) throws IOException {
+        if (revision < 0) return false;
+        try (DataInputStream in = new DataInputStream(new ParcelFileDescriptor.AutoCloseInputStream(reader.open(FENCE)))) {
+            return in.readLong() == revision;
+        }
     }
     private FrameworkSettings() {}
 }
