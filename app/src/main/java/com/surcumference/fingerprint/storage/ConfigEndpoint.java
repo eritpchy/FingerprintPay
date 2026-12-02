@@ -38,7 +38,9 @@ final class ConfigEndpoint {
                 boolean management = "beginDonation".equals(op) || "cancelDonation".equals(op) || "donationStatus".equals(op);
                 boolean target = "pendingDonation".equals(op) || "claimDonation".equals(op) || "completeDonation".equals(op);
                 if (!(own && management || !own && host && target)) throw new SecurityException("Donation access denied");
-                return donations.request(request);
+                JSONObject response = donations.request(request);
+                if ("beginDonation".equals(op)) FrameworkSettings.notifyPending(pkg, "pendingDonation");
+                return response;
             }
             if (own && ("claimPassword".equals(op) || "pendingPassword".equals(op) || "commitPassword".equals(op) || "credential".equals(op)))
                 throw new SecurityException("This operation requires the target application");
@@ -47,6 +49,8 @@ final class ConfigEndpoint {
             // Management surfaces may replace a password but never retrieve one.
             if (own && "reveal".equals(request.optString("op"))) throw new SecurityException("Password is write-only here");
             JSONObject response = store.request(request);
+            if (own && "password".equals(op) && !request.optString("password").isEmpty())
+                FrameworkSettings.notifyPending(pkg, "pendingPassword");
             if (own && "patch".equals(request.optString("op")) && request.getJSONObject("values").has("show_icon")) {
                 store.syncLauncherIcon();
             }

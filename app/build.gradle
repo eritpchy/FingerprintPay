@@ -8,7 +8,7 @@ android {
         applicationId "com.surcumference.fingerprintpay"
         minSdk 23
         targetSdk 37
-        versionCode 136
+        versionCode 137
         versionName "7.1.1"
         buildConfigField "String", "APP_PRODUCT_NAME", "\"FingerprintPay\""
     }
@@ -85,6 +85,8 @@ dependencies {
     implementation 'com.github.getActivity:EasyHttp:13.8'
     implementation 'com.github.getActivity:Toaster:15.0'
     compileOnly 'de.robv.android.xposed:api:82'
+    compileOnly 'io.github.libxposed:api:102.0.0'
+    implementation 'io.github.libxposed:service:102.0.0'
 }
 
 android.sourceSets.main.java.srcDir rootProject.file('sensor/src/main/java')

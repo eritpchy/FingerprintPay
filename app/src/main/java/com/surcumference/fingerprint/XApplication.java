@@ -19,5 +19,7 @@ public class XApplication extends Application {
     public void onCreate() {
         super.onCreate();
         Toaster.init(this);
+        if (android.os.Build.VERSION.SDK_INT >= 26)
+            com.surcumference.fingerprint.storage.FrameworkSettings.listen(this);
     }
 }

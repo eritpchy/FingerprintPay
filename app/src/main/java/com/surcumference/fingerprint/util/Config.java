@@ -124,7 +124,23 @@ public final class Config {
     public boolean isUseBiometricApi() { return option("biometric_api", false); }
     public boolean isVolumeDownMonitorEnabled() { return option("volume_down_monitor_enabled", true); }
     private String skipKey() { return "skip_" + PluginApp.getCurrentType().name().toLowerCase(Locale.ROOT); }
-    public void setSkipVersion(String value) { set(skipKey(), value); }
+    public static boolean validSkipVersion(String value) {
+        return value != null && value.length() <= 128
+                && value.matches("v?[0-9]+(?:[.][0-9]+){1,3}(?:[-+ ][a-zA-Z0-9._+ #预览版-]+)?");
+    }
+    public void setSkipVersion(String value) throws Exception {
+        if (!validSkipVersion(value)) throw new IllegalArgumentException("Invalid release version");
+        String key = skipKey();
+        JSONObject current = read();
+        String previous = current.getJSONObject("globals").optString(key);
+        if (value.equals(previous)) return;
+        if (!previous.isEmpty() && StringUtils.isAppNewVersion(value, previous))
+            throw new IllegalStateException("A newer release has already been skipped");
+        JSONObject updated = store.request(request("patch").put("revision", current.getLong("revision"))
+                .put("values", new JSONObject().put(key, value)));
+        if (!value.equals(updated.getJSONObject("globals").optString(key)))
+            throw new IllegalStateException("Skipped version was not saved");
+    }
     public String getSkipVersion() { try { return read().getJSONObject("globals").optString(skipKey(), ""); } catch (Exception ignored) { return ""; } }
     public void setLicenseAgree(boolean value) { set("license_agree", value); }
     public boolean isAutoUpdate() { return option("auto_update", true); }

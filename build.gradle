@@ -22,7 +22,7 @@ allprojects {
     repositories {
         exclusiveContent {
             forRepository { maven { url 'https://repo.maven.apache.org/maven2' } }
-            filter { includeGroup 'net.xdow'; includeGroup 'org.lsposed.hiddenapibypass' }
+            filter { includeGroup 'io.github.libxposed'; includeGroup 'net.xdow'; includeGroup 'org.lsposed.hiddenapibypass' }
         }
         def REPOSITORY_URL = 'https://maven.aliyun.com/nexus/content/groups/public/'
         all { ArtifactRepository repo ->

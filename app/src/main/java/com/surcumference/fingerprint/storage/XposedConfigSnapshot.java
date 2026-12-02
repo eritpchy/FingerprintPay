@@ -70,7 +70,8 @@ public final class XposedConfigSnapshot {
         }
         shared = available;
     }
-    void invalidate() {
+    void invalidate() throws Exception {
+        FrameworkSettings.invalidate(context);
         published = null;
         if (shared != null) {
             write(shared, "", managementUntil);
@@ -78,6 +79,7 @@ public final class XposedConfigSnapshot {
         }
     }
     void publish(JSONObject document) throws Exception {
+        FrameworkSettings.publish(context, document);
         if (shared == null) return;
         JSONObject sanitized = sanitized(document, user);
         try { sanitized.put("sensorProperties", com.surcumference.fingerprint.sensor.SensorProperties.snapshot(context)); }
@@ -198,6 +200,13 @@ public final class XposedConfigSnapshot {
         validateOwner(document, request, context.getPackageName(), user);
         // A snapshot without consent cannot authorize payment and may outlive a failed first setup.
         if (!document.getJSONObject("globals").optBoolean("license_agree")) return null;
+        if (!reportedDirectRead && !"credential".equals(op)) {
+            reportedDirectRead = true;
+            JSONObject settings = document.getJSONObject("apps").optJSONObject(context.getPackageName());
+            android.util.Log.i("FingerprintPay", "Xposed snapshot " + context.getPackageName()
+                    + " revision " + document.getLong("revision") + " hideDialog "
+                    + (settings != null && settings.optBoolean("hide_fingerprint_dialog")));
+        }
         if ("sensorProperties".equals(op))
             return com.surcumference.fingerprint.sensor.SensorProperties.fromSnapshot(context, document.optJSONObject("sensorProperties"));
         if ("pendingPassword".equals(op) || "pendingDonation".equals(op)) {
@@ -206,11 +215,6 @@ public final class XposedConfigSnapshot {
                     : new JSONObject().put("ok", true).put("pending", new JSONObject());
         }
         JSONObject result = respond(document, request, context.getPackageName(), user);
-        if (!reportedDirectRead) {
-            reportedDirectRead = true;
-            android.util.Log.i("FingerprintPay", "Xposed configuration read without provider: " + context.getPackageName()
-                    + " revision " + result.getLong("revision"));
-        }
         return result;
     }
     private static void validateOwner(JSONObject document, JSONObject request, String pkg, int user) throws Exception {

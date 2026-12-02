@@ -40,7 +40,7 @@ public final class ConfigStores {
         }
         return request -> {
             if (ConfigContract.PACKAGES.contains(context.getPackageName())) {
-                JSONObject local = XposedConfigSnapshot.read(context, request);
+                JSONObject local = readHostSettings(context, request);
                 if (local != null) return local;
             }
             String raw = request.toString();
@@ -58,7 +58,7 @@ public final class ConfigStores {
                             || !repeatable(request.optString("op"))) throw serviceUnavailable;
                     if (ConfigContract.PACKAGES.contains(context.getPackageName())) {
                         try {
-                            JSONObject local = XposedConfigSnapshot.read(context, request);
+                            JSONObject local = readHostSettings(context, request);
                             if (local != null) return local;
                         } catch (LinkageError | Exception snapshotUnavailable) {
                             serviceUnavailable.addSuppressed(snapshotUnavailable);
@@ -70,6 +70,12 @@ public final class ConfigStores {
             }
             return checked(response);
         };
+    }
+    private static JSONObject readHostSettings(Context context, JSONObject request) throws Exception {
+        if (FrameworkSettings.reader == null) return XposedConfigSnapshot.read(context, request);
+        try { return FrameworkSettings.read(context, request); }
+        catch (SecurityException denied) { throw denied; }
+        catch (Exception unavailable) { return null; }
     }
     private static JSONObject providerRequest(Context context, String request) throws Exception {
         ContentProviderClient client = context.getContentResolver().acquireUnstableContentProviderClient(
