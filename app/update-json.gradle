@@ -1,5 +1,7 @@
 import groovy.json.JsonOutput
 
+if (providers.gradleProperty('fingerprintPayPreview').getOrElse('false').toBoolean()) return
+
 project.ext.moduleFrameworks.each { pluginType ->
     def versionName = android.defaultConfig.versionName
     def info = [

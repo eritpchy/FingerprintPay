@@ -129,18 +129,20 @@ jobs:
         run: |
           VERSION=$(sed -n 's/^[[:space:]]*versionName "\([^"]*\)".*/\1/p' app/build.gradle)
           test -n "$VERSION"
-          if [ "$GITHUB_REF_NAME" = "$DEFAULT_BRANCH" ]; then
+          if [ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ] || grep -qx 'fingerprintPayPreview=true' gradle.properties; then
+            echo "tag=$VERSION-ci-$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+            echo "name=$VERSION CI 预览版" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
             echo "tag=$VERSION-ci" >> "$GITHUB_OUTPUT"
             echo "name=$VERSION" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=$VERSION-ci-$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
-            echo "name=$VERSION CI #$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Release draft
         uses: softprops/action-gh-release@v2
         with:
           draft: true
-          prerelease: ${{ github.ref_name != github.event.repository.default_branch }}
+          prerelease: ${{ steps.release.outputs.prerelease == 'true' }}
           target_commitish: ${{ github.sha }}
           name: ${{ steps.release.outputs.name }}
           tag_name: ${{ steps.release.outputs.tag }}
