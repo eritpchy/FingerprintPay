@@ -34,7 +34,6 @@
         <meta-data
             android:name="xposeddescription"
             android:value="@string/app_description" />
-        <meta-data android:name="xposedsharedprefs" android:value="true" />
         <meta-data
             android:name="xposedminversion"
             android:value="54" />
@@ -63,15 +62,10 @@
         <activity android:name=".activity.ConfigActivity" android:theme="@style/HomeTheme" android:exported="false"/>
         <service android:name=".runtime.worker.RuntimeService" android:exported="true"
             android:permission="${applicationId}.permission.RUNTIME"/>
-        <activity android:name=".activity.SkipVersionActivity" android:exported="true"
-            android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
-        <service android:name=".storage.ConfigService" android:exported="true"/>
         <provider android:name="io.github.libxposed.service.XposedProvider"
             android:authorities="${applicationId}.XposedService" android:enabled="@bool/modern_xposed_available"
             android:exported="true"/>
-        <provider android:name=".storage.ConfigProvider" android:authorities="com.surcumference.fingerprintpay.config" android:exported="true">
-            <grant-uri-permission android:path="/runtime"/>
-        </provider>
+        <provider android:name=".storage.ConfigProvider" android:authorities="com.surcumference.fingerprintpay.config" android:exported="false"/>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="com.surcumference.fingerprintpay.fileprovider"

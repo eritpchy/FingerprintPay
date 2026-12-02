@@ -11,9 +11,6 @@ public final class ConfigContract {
     public static final String AUTHORITY = BuildConfig.APPLICATION_ID + ".config";
     public static final String SOCKET = "fingerprintpay.config.v1";
     public static final List<String> PACKAGES = PaymentApplications.PACKAGES;
-    public static boolean usesHostPlugin(String pkg) {
-        return PACKAGES.indexOf(pkg) >= 0 && PACKAGES.indexOf(pkg) < 5;
-    }
     public static org.json.JSONArray applications() throws Exception {
         org.json.JSONArray result = new org.json.JSONArray();
         for (int i = 0; i < PACKAGES.size(); i++) result.put(new JSONObject().put("package", PACKAGES.get(i))

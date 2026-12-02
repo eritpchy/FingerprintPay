@@ -75,6 +75,9 @@ jobs:
           dist = root / 'module/webui/dist'
           manifest = json.loads((dist / 'manifest.json').read_text())
           with zipfile.ZipFile(apk) as app, zipfile.ZipFile(module) as archive:
+              assert app.read('META-INF/xposed/scope.list').decode().splitlines() == ['system']
+              resources = subprocess.check_output([str(signer.with_name('aapt2')), 'dump', 'resources', str(apk)], text=True)
+              assert re.search(r' array/scope\n\s*\(\) \(array\) size=1\n\s*\["system"\]', resources)
               parts = json.loads(archive.read('payload-manifest.json'))
               assert [part['name'] for part in parts] == ['system-bridge.dex', 'worker.jar']
               verify_shared_dex(archive)

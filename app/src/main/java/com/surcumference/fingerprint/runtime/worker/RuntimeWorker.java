@@ -17,6 +17,7 @@ public final class RuntimeWorker implements AutoCloseable {
     private final Handler handler;
     private final EnrollmentSession enrollment;
     private final EnrollmentEnvelope envelopes;
+    private final RuntimeSettings settings;
     private final RuntimeConfigEndpoint endpoint;
     private final PaymentWorker payment;
     public final WorkerBridge bridge;
@@ -35,7 +36,7 @@ public final class RuntimeWorker implements AutoCloseable {
     public RuntimeWorker(Context context, WindowIdentity.Backend backend, File directory) throws Exception {
         WorkerIdentity owner = WorkerIdentity.verify(context, backend, android.os.Process.myUid() / 100000);
         CredentialStore credentials = new CredentialStore(owner, directory);
-        RuntimeSettings settings = new RuntimeSettings(owner, credentials, directory);
+        settings = new RuntimeSettings(owner, credentials, directory);
         settings.sensorContext(context);
         envelopes = new EnrollmentEnvelope(owner);
         thread = new HandlerThread("FingerprintPay-worker", android.os.Process.THREAD_PRIORITY_BACKGROUND); thread.start();
@@ -47,7 +48,8 @@ public final class RuntimeWorker implements AutoCloseable {
                     @Override public boolean post(Runnable work, long delay) { return handler.postDelayed(work, delay); }
                     @Override public void remove(Runnable work) { handler.removeCallbacks(work); }
                 }, () -> handler.post(() -> {
-                    try { payment.configurationChanged(); payment.enrolling(false); }
+                    try { payment.configurationChanged(); payment.enrolling(false);
+                        if (backend == WindowIdentity.Backend.Xposed) com.surcumference.fingerprint.storage.FrameworkSettings.publish(settings); }
                     catch (Exception failure) { payment.invalidate(com.surcumference.fingerprint.runtime.core.PaymentSessionEngine.Reason.CREDENTIAL_CHANGED); }
                 }));
         endpoint = new RuntimeConfigEndpoint(owner, settings, credentials, enrollment, envelopes, () -> bridge.status().put("payment", payment.status()));
@@ -63,11 +65,21 @@ public final class RuntimeWorker implements AutoCloseable {
             JSONObject result;
             try { result = endpoint.request(request, root); }
             finally { if ("password".equals(operation) && !enrollment.isActive()) payment.enrolling(false); }
-            if ("patch".equals(operation) || "password".equals(operation) && !enrollment.isActive()) payment.configurationChanged();
+            if ("patch".equals(operation) || "password".equals(operation) && !enrollment.isActive()) {
+                payment.configurationChanged();
+                if (this == apk) com.surcumference.fingerprint.storage.FrameworkSettings.publish(settings);
+            }
             if (result.has("runtimeEnrollment")) result.put("runtimeEnrollment", bridge.status().optBoolean("enrollment"));
             return result;
         });
     }
+    public void syncFrameworkSettings() throws Exception {
+        run(() -> {
+            com.surcumference.fingerprint.storage.FrameworkSettings.publish(settings);
+            return null;
+        });
+    }
+
     public JSONObject seal(String pkg, long version, char[] password) throws Exception {
         return run(() -> endpoint.seal(pkg, version, password));
     }

@@ -149,9 +149,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         invalidate(PaymentSessionEngine.Reason.CREDENTIAL_CHANGED);
         int mask = 0;
         for (int i = 0; i < ConfigContract.PACKAGES.size(); i++) {
-            String pkg = ConfigContract.PACKAGES.get(i);
-            if (owner.backend == WindowIdentity.Backend.Xposed && ConfigContract.usesHostPlugin(pkg)) continue;
-            JSONObject state = settings.read(pkg);
+            JSONObject state = settings.read(ConfigContract.PACKAGES.get(i));
             JSONObject app = state.getJSONObject("settings");
             if (state.getJSONObject("globals").optBoolean("license_agree") && app.optBoolean("scope")
                     && (!app.optBoolean("hasPassword") || app.optBoolean("switch_on1"))) mask |= 1 << i;

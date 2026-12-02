@@ -25,10 +25,7 @@ public final class ManagementConfigSync implements Application.ActivityLifecycle
     private void schedule(String transition) {
         worker.execute(() -> {
             try {
-                FrameworkSettings.awaitPreviouslyPublishedService(app);
-                ConfigEndpoint.get(app).syncSettings(transition);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
+                com.surcumference.fingerprint.runtime.worker.RuntimeWorker.apk(app).syncFrameworkSettings();
             } catch (Exception failure) {
                 Log.w("FingerprintPay", "Settings sync failed on " + transition, failure);
             }

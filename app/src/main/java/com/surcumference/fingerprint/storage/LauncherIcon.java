@@ -17,14 +17,14 @@ public final class LauncherIcon extends BroadcastReceiver {
             manager.setComponentEnabledSetting(component, state, PackageManager.DONT_KILL_APP);
     }
 
-    static void restore(LocalConfigStore store) {
-        try { store.syncLauncherIcon(); }
-        catch (Exception error) { Log.e("FingerprintPay", "Cannot restore launcher icon", error); }
-    }
-
     @Override public void onReceive(Context context, Intent intent) {
         if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())) {
-            ConfigEndpoint.get(context).restoreLauncher();
+            try {
+                org.json.JSONObject result = com.surcumference.fingerprint.runtime.worker.RuntimeWorker.apk(context).request(
+                        new org.json.JSONObject().put("op", "read").put("user", android.os.Process.myUid() / 100000)
+                                .put("package", "com.tencent.mm"), false);
+                setVisible(context, result.getJSONObject("globals").optBoolean("show_icon", true));
+            } catch (Exception failure) { Log.e("FingerprintPay", "Cannot restore launcher icon"); }
         }
     }
 }

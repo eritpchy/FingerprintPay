@@ -37,7 +37,6 @@ public class ConfigActivity extends Activity {
     private Runnable unregisterBack;
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        ConfigStores.grantHostVisibility(this);
         web = new WebView(this);
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setSaveFormData(false);
@@ -181,38 +180,11 @@ public class ConfigActivity extends Activity {
         }
         @JavascriptInterface public String donationStatus(String channel, String id) {
             try { return com.surcumference.fingerprint.util.DonateUtils.request(ConfigActivity.this, "donationStatus", channel, id).toString(); }
-            catch (Exception error) { return "{\"ok\":false,\"error\":\"请确认 Xposed 模块已启用并作用于所选应用，再重新打开应用\"}"; }
+            catch (Exception error) { return "{\"ok\":false,\"error\":\"请检查系统作用域的连接状态后重试\"}"; }
         }
         @JavascriptInterface public void cancelDonation(String channel, String id) {
             try { com.surcumference.fingerprint.util.DonateUtils.request(ConfigActivity.this, "cancelDonation", channel, id); }
             catch (Exception ignored) {}
-        }
-        @JavascriptInterface public String openApplication(String pkg) {
-            java.util.concurrent.FutureTask<String> launch = new java.util.concurrent.FutureTask<>(() -> launchApplication(pkg));
-            runOnUiThread(launch);
-            try { return launch.get(5, java.util.concurrent.TimeUnit.SECONDS); }
-            catch (Exception error) { launch.cancel(false); return "{\"ok\":false,\"error\":\"打开应用超时，请返回设置重试\"}"; }
-        }
-        private String launchApplication(String pkg) {
-            try {
-                if (!com.surcumference.fingerprint.storage.ConfigContract.PACKAGES.contains(pkg)) throw new SecurityException("Unknown application");
-                if (!isForeground()) throw new IllegalStateException("请返回设置页面后重试录入");
-                Intent intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg);
-                java.util.List<android.content.pm.ResolveInfo> entries = getPackageManager().queryIntentActivities(intent, 0);
-                if (entries.isEmpty()) throw new IllegalStateException("无法找到所选应用的主入口");
-                android.content.pm.ActivityInfo entry = entries.get(0).activityInfo;
-                if (entry == null || !pkg.equals(entry.packageName) || !entry.exported)
-                    throw new IllegalStateException("无法找到所选应用的主入口");
-                intent.setClassName(entry.packageName, entry.name);
-                intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
-                Toast.makeText(ConfigActivity.this,
-                        "请在打开的应用中验证指纹；未弹出请返回设置重试，并检查模块作用域", Toast.LENGTH_LONG).show();
-                startActivity(intent);
-                return "{\"ok\":true}";
-            } catch (Exception error) {
-                try { return new JSONObject().put("ok", false).put("error", error.getMessage()).toString(); }
-                catch (Exception ignored) { return "{\"ok\":false}"; }
-            }
         }
         @JavascriptInterface public String request(String raw) {
             try {

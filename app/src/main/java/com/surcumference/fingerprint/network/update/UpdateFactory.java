@@ -90,7 +90,7 @@ public class UpdateFactory {
                     updateInfoView.setContent(updateInfo.content);
                     if (sameBackend) {
                         updateInfoView.withOnNeutralButtonClickListener((dialogInterface, i) -> {
-                            skipVersion(context, type, updateInfo.version);
+                            skipVersion(context, updateInfo.version);
                             dialogInterface.dismiss();
                         });
                     } else updateInfoView.withNeutralButtonText(null);
@@ -113,25 +113,13 @@ public class UpdateFactory {
         }
     }
 
-    private static void skipVersion(Context context, PluginType type, String version) {
+    private static void skipVersion(Context context, String version) {
         Task.onBackground(() -> {
             try {
                 Config.from(context).setSkipVersion(version);
                 Task.onMain(() -> Toaster.showShort("已跳过该版本"));
             } catch (Exception error) {
-                Task.onMain(() -> {
-                    Activity activity = ActivityContext.find(context);
-                    if (type == PluginType.Xposed && Config.validSkipVersion(version) && activity != null
-                            && com.surcumference.fingerprint.storage.ConfigContract.PACKAGES.contains(activity.getPackageName())) {
-                        Intent intent = new Intent().setClassName(BuildConfig.APPLICATION_ID,
-                                com.surcumference.fingerprint.activity.SkipVersionActivity.class.getName());
-                        try {
-                            activity.startActivityForResult(intent.putExtra("version", version), 0x4f50);
-                            return;
-                        } catch (RuntimeException unavailable) { L.e(unavailable); }
-                    }
-                    Toaster.showShort("未能保存跳过版本");
-                });
+                Task.onMain(() -> Toaster.showShort("未能保存跳过版本"));
             }
         });
     }

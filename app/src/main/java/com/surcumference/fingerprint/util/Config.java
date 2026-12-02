@@ -23,7 +23,7 @@ public final class Config {
     private Config(Context context) {
         this.context = context;
         com.surcumference.fingerprint.sensor.SensorLocation.underDisplay(context);
-        pkg = ConfigContract.usesHostPlugin(context.getPackageName()) ? context.getPackageName() : ConfigContract.PACKAGES.get(0);
+        pkg = ConfigContract.PACKAGES.contains(context.getPackageName()) ? context.getPackageName() : ConfigContract.PACKAGES.get(0);
         store = ConfigStores.forContext(context);
         cleanupLegacy(context);
     }

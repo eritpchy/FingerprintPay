@@ -45,7 +45,6 @@ public final class RuntimeConfigEndpoint {
                         .put("connected", runtime.optBoolean("connected"));
                 org.json.JSONArray required = new org.json.JSONArray().put(xposed ? "system" : "system_server");
                 if (xposed) {
-                    required.put(com.surcumference.fingerprint.BuildConfig.APPLICATION_ID);
                     scope.put("apkActive", com.surcumference.fingerprint.storage.XposedRuntime.active())
                             .put("framework", com.surcumference.fingerprint.storage.XposedRuntime.framework());
                 }

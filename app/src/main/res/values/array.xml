@@ -2,11 +2,5 @@
 <resources>
     <string-array name="scope">
         <item>system</item>
-        <item>com.tencent.mm</item>
-        <item>com.eg.android.AlipayGphone</item>
-        <item>com.taobao.taobao</item>
-        <item>com.tencent.mobileqq</item>
-        <item>com.unionpay</item>
-        <item>com.surcumference.fingerprintpay</item>
     </string-array>
 </resources>

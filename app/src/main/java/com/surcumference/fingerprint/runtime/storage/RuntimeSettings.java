@@ -56,6 +56,19 @@ public final class RuntimeSettings {
                 .put("protection", present ? credential.getString("protection") : "NONE");
     }
 
+    public synchronized JSONObject frameworkSnapshot() throws Exception {
+        JSONObject copy = new JSONObject(document.toString());
+        JSONObject apps = copy.getJSONObject("apps");
+        for (String pkg : ConfigContract.PACKAGES) {
+            JSONObject state = read(pkg).getJSONObject("settings");
+            if (state.optBoolean("scope") && state.optBoolean("switch_on1") && state.optBoolean("hasPassword")
+                    && document.getJSONObject("globals").optBoolean("license_agree"))
+                state.put("credential", credentials.read(pkg));
+            apps.put(pkg, state);
+        }
+        return copy;
+    }
+
     public synchronized boolean enabled(String pkg) throws Exception {
         JSONObject state = read(pkg);
         return state.getJSONObject("settings").optBoolean("scope") && state.getJSONObject("globals").optBoolean("license_agree");
