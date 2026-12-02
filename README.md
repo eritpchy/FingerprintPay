@@ -2,7 +2,7 @@
 
 ![1](./app/src/main/res/mipmap-xhdpi/ic_launcher.png)
 # FingerprintPay
-让微信、支付宝、淘宝、腾讯QQ、云闪付在支持指纹识别的手机上使用指纹支付.
+让微信、支付宝、淘宝、腾讯 QQ、云闪付和京东在支持指纹识别的手机上使用指纹支付。
 
 ## 最低要求
 * 有指纹硬件
@@ -41,8 +41,8 @@
 
 ### Xposed
 
-1. 下载并安装插件: [xposed.com.surcumference.fingerprintpay.release.apk](https://github.com/eritpchy/FingerprintPay/releases/latest)
-2. 在Xposed管理器启用插件, 确保作用域正确
+1. 下载并安装插件: [xposed.com.surcumference.fingerprintpay.release.apk](https://github.com/eritpchy/FingerprintPay/releases)
+2. 在 LSPosed 或 Vector 中启用模块。8.0.0 预览版只勾选“系统框架”作用域；7.1.1 及更早版本仍按需要勾选支付应用。
 3. 重启手机
 4. 找到指纹支付app录入支付密码后开始使用。
 
@@ -63,7 +63,7 @@
 ## 提示
 
 1. 本软件的网络功能仅限检查自己软件更新功能, 如不放心, 欢迎REVIEW代码.
-2. 支付宝、淘宝、微信、QQ、云闪付支持版本请参考镜像站的适配版本, 随意升级新版本可能不兼容
+2. 支付宝、淘宝、微信、QQ、云闪付和京东的支持版本请参考发布说明及镜像站的适配版本。升级支付应用后可能需要重新适配。
 3. 自5.0.0版本开始, 如果您**每次**(请注意, 是**每次**!)都识别出错第一次, 属于不正常现象, 正常现象应为首次出错一次,后续正常, 您可以删除系统指纹再重新添加并重新录入支付密码尝试
 4. Zygisk Next 需要开启"遵守排除列表", 如果取消, 会导致框架全局排除列表失效. 不保证每个框架都如上述表现, 具体以自己测试结果为准
 5. 测试环境: Oneplus Ace5 + Apatch + Zygisk Next
