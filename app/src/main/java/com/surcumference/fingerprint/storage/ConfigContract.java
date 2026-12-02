@@ -11,6 +11,9 @@ public final class ConfigContract {
     public static final String AUTHORITY = BuildConfig.APPLICATION_ID + ".config";
     public static final String SOCKET = "fingerprintpay.config.v1";
     public static final List<String> PACKAGES = PaymentApplications.PACKAGES;
+    public static boolean usesHostPlugin(String pkg) {
+        return PACKAGES.indexOf(pkg) >= 0 && PACKAGES.indexOf(pkg) < 5;
+    }
     public static org.json.JSONArray applications() throws Exception {
         org.json.JSONArray result = new org.json.JSONArray();
         for (int i = 0; i < PACKAGES.size(); i++) result.put(new JSONObject().put("package", PACKAGES.get(i))
@@ -49,6 +52,13 @@ public final class ConfigContract {
                 || !record.getString("iv").matches("[0-9a-f]{24}")
                 || !record.getString("data").matches("[0-9a-f]{34,2080}") || record.getString("data").length() % 2 != 0)
             throw new IllegalArgumentException("Invalid password record");
+    }
+    static JSONObject credential(JSONObject settings, JSONObject globals, long version) throws Exception {
+        if (!settings.optBoolean("scope") || !settings.optBoolean("switch_on1") || !settings.optBoolean("hasPassword")
+                || settings.optBoolean("requiresReentry") || !globals.optBoolean("license_agree")
+                || version != settings.optLong("credentialVersion") || settings.optJSONObject("secret") == null)
+            throw new SecurityException("Password changed or payment disabled");
+        return new JSONObject().put("ok", true).put("record", new JSONObject(settings.getJSONObject("secret").toString()));
     }
     public static boolean global(String key) {
         return "show_icon".equals(key) || "license_agree".equals(key) || "auto_update".equals(key)

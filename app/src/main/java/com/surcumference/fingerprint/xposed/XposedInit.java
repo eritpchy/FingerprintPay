@@ -32,6 +32,8 @@ public final class XposedInit implements IXposedHookLoadPackage {
                     android.util.Log.w("FingerprintPay", "Legacy biometric operation handle unavailable", failure);
                 }
             }
+        } else if (param.isFirstApplication && com.surcumference.fingerprint.storage.ConfigContract.usesHostPlugin(param.packageName)) {
+            XposedHost.initialize(param.packageName);
         }
     }
 }

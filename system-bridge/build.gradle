@@ -9,7 +9,7 @@ android {
     }
 }
 android.sourceSets.main.java.srcDir rootProject.file('sensor/src/main/java')
-dependencies { api 'net.xdow:fingerprint-location-android:0.4.0' }
+dependencies { api 'net.xdow:fingerprint-location-android:0.6.0' }
 apply from: rootProject.file('gradle/android-toolchain.gradle')
 apply from: rootProject.file('gradle/payment-apps.gradle')
 

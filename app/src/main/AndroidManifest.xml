@@ -1,4 +1,4 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:tools="http://schemas.android.com/tools" xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <uses-sdk tools:overrideLibrary="io.github.libxposed.api,io.github.libxposed.service,io.github.libxposed.service.interfaces"/>
     <queries>
         <package android:name="com.topjohnwu.magisk"/>
         <package android:name="io.github.huskydg.magisk"/>
@@ -62,7 +63,15 @@
         <activity android:name=".activity.ConfigActivity" android:theme="@style/HomeTheme" android:exported="false"/>
         <service android:name=".runtime.worker.RuntimeService" android:exported="true"
             android:permission="${applicationId}.permission.RUNTIME"/>
-        <provider android:name=".storage.ConfigProvider" android:authorities="com.surcumference.fingerprintpay.config" android:exported="false"/>
+        <activity android:name=".activity.SkipVersionActivity" android:exported="true"
+            android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <service android:name=".storage.ConfigService" android:exported="true"/>
+        <provider android:name="io.github.libxposed.service.XposedProvider"
+            android:authorities="${applicationId}.XposedService" android:enabled="@bool/modern_xposed_available"
+            android:exported="true"/>
+        <provider android:name=".storage.ConfigProvider" android:authorities="com.surcumference.fingerprintpay.config" android:exported="true">
+            <grant-uri-permission android:path="/runtime"/>
+        </provider>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="com.surcumference.fingerprintpay.fileprovider"

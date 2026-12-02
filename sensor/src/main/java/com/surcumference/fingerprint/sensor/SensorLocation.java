@@ -19,6 +19,12 @@ public final class SensorLocation {
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "FingerprintPay-sensor"); thread.setDaemon(true); return thread;
     });
+    public interface PropertySource {
+        org.json.JSONObject read(Context context) throws Exception;
+    }
+    private static volatile PropertySource propertySource;
+    public static void setPropertySource(PropertySource source) { propertySource = source; }
+
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final LinkedHashMap<String, Entry> CACHE = new LinkedHashMap<>();
     private static final class Entry {
@@ -58,10 +64,11 @@ public final class SensorLocation {
                 WORK.execute(() -> {
                     Resolution result = null;
                     try {
-                        result = FingerprintLocation.query(retained, display, new FingerprintLocation.Options.Builder()
-                                .sensorId(sensor).vivoServiceTimeoutMillis(500).build());
+                        result = query(retained, display, sensor);
                         if (!display.isValid() || !key.equals(key(display, sensor))) result = null;
-                    } catch (RuntimeException | LinkageError unavailable) { }
+                    } catch (RuntimeException | LinkageError unavailable) {
+                        result = new com.surcumference.fingerprintlocation.core.Probe().unavailable();
+                    }
                     synchronized (CACHE) {
                         task.result = result; task.pending = false;
                         task.expires = SystemClock.elapsedRealtime() + (result != null && result.typeStatus == Resolution.TypeStatus.KNOWN ? 300000 : 15000);
@@ -72,6 +79,22 @@ public final class SensorLocation {
             }
             return null;
         }
+    }
+    static Resolution query(Context context, Display display, int sensor) {
+        Resolution result = FingerprintLocation.query(context, display, new FingerprintLocation.Options.Builder()
+                .sensorId(sensor).vivoServiceTimeoutMillis(500).build());
+        if (result.status == Resolution.Status.ACCESS_DENIED || result.status == Resolution.Status.UNAVAILABLE) {
+            try {
+                PropertySource source = propertySource;
+                if (source == null) return result;
+                org.json.JSONObject properties = source.read(context);
+                Resolution shared = FingerprintLocation.query(context, display, new FingerprintLocation.Options.Builder()
+                        .sensorId(sensor).vivoServiceTimeoutMillis(500)
+                        .properties(name -> properties.optString(name, "")).build());
+                if (shared.status == Resolution.Status.FOUND) result = shared;
+            } catch (Exception | LinkageError unavailable) { }
+        }
+        return result;
     }
     public static void forget(Runnable changed) {
         synchronized (CACHE) { for (Entry entry : CACHE.values()) entry.callbacks.remove(changed); }

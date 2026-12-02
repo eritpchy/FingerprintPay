@@ -62,9 +62,9 @@ jobs:
       - name: Verify release artifacts
         run: |
           python3 - <<'PYVERIFY'
-          import hashlib, json, os, pathlib, re, subprocess, sys, zipfile
+          import hashlib, io, json, os, pathlib, re, subprocess, sys, zipfile
           sys.path.insert(0, 'module')
-          from module_archive import read_file
+          from module_archive import read_file, verify_shared_dex
           root = pathlib.Path('.')
           metadata = json.loads((root / 'app/build/outputs/apk/release/output-metadata.json').read_text())['elements'][0]
           apk = root / 'app/build/outputs/apk/release' / metadata['outputFile']
@@ -75,18 +75,25 @@ jobs:
           dist = root / 'module/webui/dist'
           manifest = json.loads((dist / 'manifest.json').read_text())
           with zipfile.ZipFile(apk) as app, zipfile.ZipFile(module) as archive:
+              parts = json.loads(archive.read('payload-manifest.json'))
+              assert [part['name'] for part in parts] == ['system-bridge.dex', 'worker.jar']
+              verify_shared_dex(archive)
+              with zipfile.ZipFile(io.BytesIO(archive.read('worker.jar'))) as worker:
+                  dex_files = [name for name in app.namelist() if re.fullmatch(r'classes[0-9]*[.]dex', name)]
+                  assert dex_files and all(app.read(name) == worker.read(name) for name in dex_files)
               for name in [*manifest['files'], 'manifest.json']:
                   assert app.read('assets/' + name) == read_file(archive, 'webroot/' + name) == (dist / name).read_bytes(), name
               for abi in ['arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64']:
                   assert read_file(archive, 'lib/' + abi + '/libzygisk-module-xfingerprint-pay-all.so')
                   assert archive.read('bin/' + abi + '/fpconfig')
               assert 'debug-file-dex' not in archive.namelist()
+              assert not any(name.endswith('.apk') for name in archive.namelist())
           mapping = (root / 'app/build/outputs/mapping/release/mapping.txt').read_text()
           assert 'com.surcumference.fingerprint.storage.XposedActivation -> com.surcumference.fingerprint.storage.XposedActivation:' in mapping
           assert re.search(r'\bframeworkVersion\(\)(?::[0-9:]+)? -> frameworkVersion$', mapping, re.MULTILINE)
           artifacts = [apk, module]
           (root / 'SHA256SUMS').write_text(''.join(hashlib.sha256(path.read_bytes()).hexdigest() + '  ' + path.name + '\n' for path in artifacts))
-          print('Verified signed release inputs, four ABIs, R8 and matching WebUI assets')
+          print('Verified signed release inputs, one shared DEX copy, four ABIs, R8 and matching WebUI assets')
           PYVERIFY
       - name: Upload Apk
         uses: actions/upload-artifact@v7

@@ -32,7 +32,6 @@ import com.surcumference.fingerprint.util.ApplicationUtils;
 import com.surcumference.fingerprint.util.BizBiometricIdentify;
 import com.surcumference.fingerprint.util.BlackListUtils;
 import com.surcumference.fingerprint.util.Config;
-import com.surcumference.fingerprint.util.NotifyUtils;
 import com.surcumference.fingerprint.util.Task;
 import com.surcumference.fingerprint.util.ViewUtils;
 import com.surcumference.fingerprint.util.WeChatVersionControl;
@@ -67,6 +66,8 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
     private ViewGroup mPaymentRoot;
     private AlertDialog mPaymentDialog;
     private PaymentMethodWatch mPaymentMethodWatch;
+    private final WeChatPaymentDimmer mPaymentDimmer = new WeChatPaymentDimmer();
+    private final java.util.Random mInputRandom = new java.util.Random();
 
     public int getVersionCode(Context context) {
         if (mWeChatVersionCode != 0) {
@@ -94,7 +95,7 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
             @Override public void onInited(BizBiometricIdentify identify) {
                 if (!mPaymentSession.isActive(token)) return;
                 ViewUtils.setAlpha(mPaymentDialog, identify.isUsingBiometricApi() ? 0 : 1);
-                ViewUtils.setDimAmount(mPaymentDialog, identify.isUsingBiometricApi() ? 0 : 0.6f);
+                if (mPaymentDialog != null) mPaymentDialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             }
 
             @Override
@@ -339,40 +340,64 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
                 && keyboardLayout((View) target) == keyboard);
     }
 
-    private void inputDigitalPasswordByTouch(Context context, View keyboard, String password, int versionCode,
+    private void inputDigitalPasswordByKeyboard(Context context, View keyboard, String password, int versionCode,
                                              long token, Runnable restore) {
         List<View> keys = resolvePasswordKeys(context, keyboard, password,
                 WeChatVersionControl.getDigitPasswordKeyPad(versionCode));
-        for (int i = 0; i < keys.size(); i++) {
-            View key = keys.get(i);
-            mInputHandler.postDelayed(() -> {
-                if (!isInputCurrent(token, key)) {
-                    if (mPaymentSession.owns(token)) restore.run();
-                    return;
-                }
-                try {
-                    long now = SystemClock.uptimeMillis();
-                    float x = key.getWidth() / 2f;
-                    float y = key.getHeight() / 2f;
-                    MotionEvent down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0);
-                    MotionEvent up = MotionEvent.obtain(now, now + 25, MotionEvent.ACTION_UP, x, y, 0);
-                    try {
-                        boolean pressed = key.dispatchTouchEvent(down);
-                        boolean released = key.dispatchTouchEvent(up);
-                        if (!pressed || !released) restore.run();
-                    } finally {
-                        down.recycle();
-                        up.recycle();
+        boolean direct = true;
+        for (View key : keys) direct &= key.hasOnClickListeners();
+        if (!direct) {
+            inputPasswordKey(keys, new java.util.IdentityHashMap<>(), 0, token, restore, 0);
+            return;
+        }
+        mInputHandler.post(() -> {
+            try {
+                for (View key : keys) {
+                    if (!isInputCurrent(token, key) || !key.isEnabled()) {
+                        if (mPaymentSession.owns(token)) restore.run();
+                        return;
                     }
-                } catch (Exception e) {
-                    L.e("WeChat keyboard input failed", e);
+                    // Invoke the host listener synchronously so repeated keys cannot coalesce in View's posted click.
+                    if (!key.performClick()) { restore.run(); return; }
+                    if (!mPaymentSession.isActive(token)) return;
+                }
+                mPaymentDimmer.completed();
+                restore.run();
+            } catch (Exception error) {
+                L.e("WeChat keyboard input failed", error);
+                restore.run();
+            }
+        });
+    }
+
+    private void inputPasswordKey(List<View> keys, java.util.Map<View, Long> readyAt,
+                                  int index, long token, Runnable restore, long delay) {
+        mInputHandler.postDelayed(() -> {
+            View key = keys.get(index);
+            if (!isInputCurrent(token, key) || !key.isEnabled()) {
+                if (mPaymentSession.owns(token)) restore.run();
+                return;
+            }
+            try {
+                long dispatchedAt = SystemClock.uptimeMillis();
+                if (!ViewUtils.performActionClick(key)) { restore.run(); return; }
+                if (!mPaymentSession.isActive(token)) return;
+                // Android can defer clearing pressed state after UP on the same View.
+                readyAt.put(key, SystemClock.uptimeMillis() + 65 + mInputRandom.nextInt(6));
+                if (index + 1 < keys.size()) {
+                    Long nextReady = readyAt.get(keys.get(index + 1));
+                    long due = Math.max(dispatchedAt + 4 + mInputRandom.nextInt(5), nextReady == null ? 0 : nextReady);
+                    inputPasswordKey(keys, readyAt, index + 1, token, restore,
+                            Math.max(0, due - SystemClock.uptimeMillis()));
+                } else {
+                    mPaymentDimmer.completed();
                     restore.run();
                 }
-            }, i * 70L);
-        }
-        mInputHandler.postDelayed(() -> {
-            if (mPaymentSession.isActive(token)) restore.run();
-        }, keys.size() * 70L + 300);
+            } catch (Exception e) {
+                L.e("WeChat keyboard input failed", e);
+                restore.run();
+            }
+        }, delay);
     }
 
     private List<View> resolvePasswordKeys(Context context, View keyboard, String password,
@@ -410,10 +435,9 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
         String passwordEncrypted = config.getPasswordEncrypted();
 
         int versionCode = getVersionCode(context);
-        WeChatPayDialog payDialogView = WeChatPayDialog.findFrom(versionCode, rootView);
+        WeChatPayDialog payDialogView = WeChatPayDialog.findFrom(versionCode, rootView, false);
         L.d(payDialogView);
         if (payDialogView == null) {
-            NotifyUtils.notifyVersionUnSupport(context, Constant.PACKAGE_NAME_WECHAT);
             return;
         }
 
@@ -429,7 +453,7 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
     private void startPayment(Activity activity, ViewGroup root, Config config, String encrypted,
                               EditText input, List<View> keyboards, View keyboardKey) {
         View target = keyboardKey != null ? keyboardKey : input;
-        if (keyboards.isEmpty() || !isPaymentViewVisible(target)
+        if (keyboards.isEmpty() || !isPaymentViewVisible(target) || !isPasswordInputEmpty(input)
                 || !PaymentPasswordGuard.ready(config, target)
                 || !mPaymentSession.begin(activity, target, SystemClock.uptimeMillis())) return;
         long token = mPaymentSession.token();
@@ -448,6 +472,7 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
         mPaymentSession.restoreWith(token, () -> {
             mInputHandler.removeCallbacksAndMessages(null);
             dismissPaymentDialog();
+            mPaymentDimmer.release();
             cancelFingerprintIdentify();
             mMockCurrentUser = false;
         });
@@ -456,7 +481,8 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
         stopPaymentMethodWatch();
         mPaymentMethodWatch = new PaymentMethodWatch(activity, root, keyboardKey);
         mPaymentMethodWatch.schedule();
-        if (!config.isUnderDisplayFingerprint()) {
+        mPaymentDimmer.show(target);
+        if (!config.isHideFingerprintDialog()) {
             AlipayPayView prompt = new AlipayPayView(activity)
                     .withOnCancelButtonClickListener(shown -> finish.run())
                     .withOnDismissListener(shown -> {
@@ -465,6 +491,7 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
             AlertDialog dialog = prompt.showInDialog();
             if (!mPaymentSession.isActive(token)) { DialogUtils.dismiss(dialog); return; }
             mPaymentDialog = dialog;
+            dialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             if (config.isVolumeDownMonitorEnabled()) {
                 ViewUtils.registerVolumeKeyDownEventListener(dialog.getWindow(), event -> {
                     if (!mPaymentSession.isActive(token)) return false;
@@ -475,12 +502,14 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
         }
         initFingerPrintLock(activity, config, encrypted, password -> {
             if (!mPaymentSession.isActive(token)) return;
+            if (!isPasswordInputEmpty(input)) { finish.run(); return; }
             stopPaymentMethodWatch();
             dismissPaymentDialog();
             wakePasswordKeyboard(input);
+            if (!isPasswordInputEmpty(input)) { finish.run(); return; }
             BlackListUtils.applyIfNeeded(activity);
             if (keyboardKey != null) {
-                inputDigitalPasswordByTouch(activity, keyboards.get(0), password, getVersionCode(activity), token, finish);
+                inputDigitalPasswordByKeyboard(activity, keyboards.get(0), password, getVersionCode(activity), token, finish);
             } else {
                 inputDigitalPassword(activity, input, password, keyboards, token, finish);
             }
@@ -492,6 +521,21 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
         mPaymentDialog = null;
         if (dialog != null) ViewUtils.unregisterVolumeKeyDownEventListener(dialog.getWindow());
         DialogUtils.dismiss(dialog);
+    }
+
+    private static boolean isPasswordInputEmpty(EditText input) {
+        if (input == null) return true;
+        if (input.length() != 0) return false;
+        try {
+            // The secure buffer can retain characters even when no password dots are visible.
+            Object length = input.getClass().getMethod("getInputLength").invoke(input);
+            return length instanceof Number && ((Number) length).intValue() == 0;
+        } catch (NoSuchMethodException ignored) {
+            return true;
+        } catch (Exception error) {
+            L.e("WeChat password state unavailable", error);
+            return false;
+        }
     }
 
     private static void wakePasswordKeyboard(EditText input) {
@@ -555,7 +599,8 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
                         List<View> forms = new ArrayList<>();
                         ViewUtils.getChildViewsByType((ViewGroup) window, ".EditHintPasswdView", forms);
                         if (forms.isEmpty()) continue;
-                        WeChatPayDialog form = WeChatPayDialog.findFrom(getVersionCode(activity), (ViewGroup) window);
+                        // The host restores its form and keyboard across multiple layout passes.
+                        WeChatPayDialog form = WeChatPayDialog.findFrom(getVersionCode(activity), (ViewGroup) window, false);
                         if (form == null || !isPaymentViewVisible(form.inputEditText)) continue;
                         stopPaymentMethodWatch();
                         if (form.inputEditText.length() == 0) onPayDialogShown(activity, (ViewGroup) window);
@@ -580,7 +625,7 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
 
     private void inputDigitalPassword(Context context, EditText input, String password,
                                       List<View> keyboards, long token, Runnable restore) {
-        if (!isInputCurrent(token, input)) {
+        if (!isInputCurrent(token, input) || !isPasswordInputEmpty(input)) {
             restore.run();
             return;
         }
@@ -591,39 +636,19 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
                 if (ViewUtils.isShownInScreen(candidate)) { keyboard = candidate; break; }
             }
             if (keyboard == null) { restore.run(); return; }
-            List<View> keys = resolvePasswordKeys(context, keyboard, password,
-                    WeChatVersionControl.getDigitPasswordKeyPad(version));
-            input.getText().clear();
-            input.requestFocus();
-            mInputHandler.post(() -> {
-                if (!isInputCurrent(token, input)) {
-                    if (mPaymentSession.owns(token)) restore.run();
-                    return;
-                }
-                try {
-                    for (View key : keys) {
-                        if (!isInputCurrent(token, key)) {
-                            if (mPaymentSession.owns(token)) restore.run();
-                            return;
-                        }
-                        if (!ViewUtils.performActionClick(key)) { restore.run(); return; }
-                    }
-                    if (mPaymentSession.isActive(token)) restore.run();
-                } catch (Exception e) {
-                    L.e("WeChat password input failed", e);
-                    restore.run();
-                }
-            });
+            inputDigitalPasswordByKeyboard(context, keyboard, password, version, token, restore);
         } else {
             if (version >= Constant.WeChat.WECHAT_VERSION_CODE_8_0_18) {
-                input.getText().clear();
                 for (int i = 0; i < password.length() && mPaymentSession.isActive(token); i++) {
                     input.append(String.valueOf(password.charAt(i)));
                 }
             } else {
                 input.setText(password);
             }
-            if (mPaymentSession.isActive(token)) restore.run();
+            if (mPaymentSession.isActive(token)) {
+                mPaymentDimmer.completed();
+                restore.run();
+            }
         }
     }
 
@@ -712,6 +737,7 @@ public class WeChatBasePlugin implements IAppPlugin, IMockCurrentUser {
         mInputHandler.removeCallbacksAndMessages(null);
         cancelFingerprintIdentify();
         mPaymentSession.close(owner);
+        mPaymentDimmer.close();
         mRestorePassword = null;
         mPaymentRoot = null;
     }

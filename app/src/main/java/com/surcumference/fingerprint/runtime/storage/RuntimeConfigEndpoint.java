@@ -46,8 +46,8 @@ public final class RuntimeConfigEndpoint {
                 org.json.JSONArray required = new org.json.JSONArray().put(xposed ? "system" : "system_server");
                 if (xposed) {
                     required.put(com.surcumference.fingerprint.BuildConfig.APPLICATION_ID);
-                    scope.put("apkActive", com.surcumference.fingerprint.storage.XposedActivation.frameworkVersion() > 0)
-                            .put("framework", com.surcumference.fingerprint.storage.XposedActivation.frameworkName());
+                    scope.put("apkActive", com.surcumference.fingerprint.storage.XposedRuntime.active())
+                            .put("framework", com.surcumference.fingerprint.storage.XposedRuntime.framework());
                 }
                 runtime.put("scope", scope.put("required", required)).put("target", new JSONObject()
                         .put("package", application).put("user", owner.userId)
