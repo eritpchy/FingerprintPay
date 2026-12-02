@@ -20,7 +20,9 @@ public final class LocalConfigStore implements ConfigStore {
     }
     void syncLauncherIcon() throws Exception {
         synchronized (LOCK) {
-            LauncherIcon.setVisible(context, document().getJSONObject("globals").getBoolean("show_icon"));
+            JSONObject doc = document();
+            snapshot.publish(doc);
+            LauncherIcon.setVisible(context, doc.getJSONObject("globals").getBoolean("show_icon"));
         }
     }
     void managementActive() {

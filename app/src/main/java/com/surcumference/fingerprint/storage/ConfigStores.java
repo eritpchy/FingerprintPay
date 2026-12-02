@@ -39,6 +39,10 @@ public final class ConfigStores {
             } catch (SecurityException ignored) { /* Older management APKs do not offer a grant. */ }
         }
         return request -> {
+            if (ConfigContract.PACKAGES.contains(context.getPackageName())) {
+                JSONObject local = XposedConfigSnapshot.read(context, request);
+                if (local != null) return local;
+            }
             String raw = request.toString();
             JSONObject response;
             try {

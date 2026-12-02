@@ -21,6 +21,7 @@ public final class XposedConfigSnapshot {
     private static final String NAME = "runtime_config_v2";
     private static boolean reportedDirectRead;
     private static File runtimeFile;
+    private static java.nio.channels.FileLock managementLock;
     private final AtomicFile shared;
     private final int user;
     private final Context context;
@@ -133,8 +134,37 @@ public final class XposedConfigSnapshot {
         } catch (Exception ignored) {}
         return true;
     }
+    private static synchronized void keepManagementAlive(File snapshot) throws Exception {
+        if (managementLock != null && managementLock.isValid()) return;
+        FileOutputStream output = new FileOutputStream(snapshot.getPath() + ".active", true);
+        try {
+            Os.fchmod(output.getFD(), 0644);
+            java.nio.channels.FileLock lock = output.getChannel().tryLock();
+            if (lock == null) throw new IllegalStateException("Management configuration already active");
+            managementLock = lock;
+        } catch (Exception error) {
+            output.close();
+            throw error;
+        }
+    }
+    private static boolean managementRunning() {
+        // The process owns the lock, so a recent lease cannot wake a terminated management app.
+        try (java.io.FileInputStream input = new java.io.FileInputStream(hostSnapshotFile().getPath() + ".active")) {
+            java.nio.channels.FileLock lock = input.getChannel().tryLock(0, Long.MAX_VALUE, true);
+            if (lock == null) return true;
+            lock.release();
+        } catch (java.nio.channels.OverlappingFileLockException active) {
+            return managementLock != null && managementLock.isValid();
+        }
+        catch (Exception unavailable) { }
+        return false;
+    }
     void managementActive() {
         if (shared == null) return;
+        try { keepManagementAlive(shared.getBaseFile()); }
+        catch (Exception unavailable) {
+            throw new IllegalStateException("Cannot publish management process state", unavailable);
+        }
         long now = System.currentTimeMillis();
         if (managementUntil < now + 120000 || managementUntil > now + 180000) {
             write(shared, contents, now + 180000);
@@ -172,13 +202,14 @@ public final class XposedConfigSnapshot {
             return com.surcumference.fingerprint.sensor.SensorProperties.fromSnapshot(context, document.optJSONObject("sensorProperties"));
         if ("pendingPassword".equals(op) || "pendingDonation".equals(op)) {
             long remaining = preferences.getLong("managementUntil", 0) - System.currentTimeMillis();
-            return remaining > 0 && remaining <= 180000 ? null
+            return remaining > 0 && remaining <= 180000 && managementRunning() ? null
                     : new JSONObject().put("ok", true).put("pending", new JSONObject());
         }
         JSONObject result = respond(document, request, context.getPackageName(), user);
         if (!reportedDirectRead) {
             reportedDirectRead = true;
-            android.util.Log.i("FingerprintPay", "Xposed configuration read without provider: " + context.getPackageName());
+            android.util.Log.i("FingerprintPay", "Xposed configuration read without provider: " + context.getPackageName()
+                    + " revision " + result.getLong("revision"));
         }
         return result;
     }
