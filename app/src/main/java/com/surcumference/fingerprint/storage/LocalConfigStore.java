@@ -18,6 +18,15 @@ public final class LocalConfigStore implements ConfigStore {
         database = new ConfigDatabase(this.context);
         snapshot = new XposedConfigSnapshot(this.context);
     }
+    void syncSettings(String transition) throws Exception {
+        synchronized (LOCK) {
+            JSONObject doc = document();
+            boolean synced = snapshot.publish(doc, true);
+            android.util.Log.i("FingerprintPay", "Settings sync " + transition + " revision " + doc.getLong("revision")
+                    + (synced ? " published" : " awaiting framework"));
+        }
+    }
+
     void syncLauncherIcon() throws Exception {
         synchronized (LOCK) {
             JSONObject doc = document();

@@ -72,9 +72,11 @@ public final class FrameworkSettings {
         fence(-1);
         published = -1;
     }
-    static synchronized void publish(Context c, JSONObject document) throws Exception {
+    static synchronized boolean publish(Context c, JSONObject document, boolean force) throws Exception {
         long revision = document.getLong("revision");
-        if (service == null || published == revision) return;
+        if (service == null) return false;
+        if (!force && published == revision) return true;
+        published = -1;
         File marker = publicationMarker(c);
         if (!marker.isFile() && !marker.createNewFile()) throw new IOException("Cannot track remote settings");
         fence(-1);
@@ -95,6 +97,7 @@ public final class FrameworkSettings {
         }
         fence(revision);
         published = revision;
+        return true;
     }
     static synchronized void notifyPending(String pkg, String op) throws IOException {
         if (service != null && !service.getRemotePreferences(group(pkg)).edit()

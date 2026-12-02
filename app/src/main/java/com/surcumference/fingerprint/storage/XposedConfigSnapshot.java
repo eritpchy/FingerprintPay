@@ -79,16 +79,21 @@ public final class XposedConfigSnapshot {
         }
     }
     void publish(JSONObject document) throws Exception {
-        FrameworkSettings.publish(context, document);
-        if (shared == null) return;
+        publish(document, false);
+    }
+    boolean publish(JSONObject document, boolean force) throws Exception {
+        boolean remote = FrameworkSettings.publish(context, document, force);
+        if (shared == null) return remote;
         JSONObject sanitized = sanitized(document, user);
         try { sanitized.put("sensorProperties", com.surcumference.fingerprint.sensor.SensorProperties.snapshot(context)); }
         catch (Exception | LinkageError unavailable) { }
         String value = sanitized.toString();
-        if (value.equals(published)) return;
+        if (!force && value.equals(published)) return true;
+        published = null;
         write(shared, value, managementUntil);
         contents = value;
         published = value;
+        return true;
     }
     private static File snapshotFile(File legacy) {
         return new File(legacy.getParentFile(), NAME + ".snapshot");

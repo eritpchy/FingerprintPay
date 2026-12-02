@@ -18,6 +18,7 @@ final class ConfigEndpoint {
         this.context = context;
         store = new LocalConfigStore(context);
     }
+    void syncSettings(String transition) throws Exception { store.syncSettings(transition); }
     void restoreLauncher() { LauncherIcon.restore(store); }
     JSONObject request(int uid, String raw) {
         try {
