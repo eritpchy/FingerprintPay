@@ -24,6 +24,7 @@
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:description="@string/app_description"
         android:supportsRtl="true"
         android:resizeableActivity="true"
         android:theme="@style/AppTheme">

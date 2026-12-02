@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">指紋支付</string>
-    <string name="app_description">讓帶指紋的手機支持微信、QQ、支付寶和淘寶的指紋支付</string>
+    <string name="app_description">為微信、支付寶系列應用程式、QQ、雲閃付和京東提供指紋付款</string>
 </resources>
