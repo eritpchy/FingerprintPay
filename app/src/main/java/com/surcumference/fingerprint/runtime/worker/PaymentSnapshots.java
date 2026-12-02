@@ -66,7 +66,7 @@ final class PaymentSnapshots implements AutoCloseable {
         long started = SystemClock.elapsedRealtime(); selectorMillis = 0;
         byte[] encoded = null, text = null;
         try {
-            int format = JdPaymentAdapter.textSnapshot(target.identity.packageName, target.activity) ? 1 : target.format;
+            int format = jdTextSnapshot(target) ? 1 : target.format;
             encoded = capture.read(target, format);
             ViewTree tree = format == 0 ? EncodedViewDecoder.decode(encoded)
                     : TextViewDecoder.decode(encoded, target.frame.left, target.frame.top);
@@ -94,6 +94,11 @@ final class PaymentSnapshots implements AutoCloseable {
         }
     }
 
+    private boolean jdTextSnapshot(WorkerBridge.Target target) {
+        String pkg = target.identity.packageName;
+        return JdPaymentAdapter.textSnapshot(pkg, target.activity) || JdPaymentAdapter.embeddedCashier(pkg, appVersion, target.activity);
+    }
+
     PaymentSnapshot read(WorkerBridge.Target target, long appVersion, long credentialVersion) throws Exception {
         return read(target, appVersion, credentialVersion, false);
     }
@@ -107,7 +112,7 @@ final class PaymentSnapshots implements AutoCloseable {
         try {
             if (accessibilityWindow != null && !accessibilityWindow.sameWindow(target.identity)) accessibilityWindow = null;
             boolean accessibility = accessibilityWindow != null && accessibilityWindow.sameWindow(target.identity);
-            int format = !accessibility && (JdPaymentAdapter.textSnapshot(target.identity.packageName, target.activity)
+            int format = !accessibility && (jdTextSnapshot(target)
                     || credentialVersion != 0 && textWindow != null && textWindow.sameWindow(target.identity)) ? 1 : target.format;
             long capturing = SystemClock.elapsedRealtime();
             encoded = capture.read(target, format);
@@ -119,7 +124,7 @@ final class PaymentSnapshots implements AutoCloseable {
             presentation = new PaymentPresentation(tree);
             stage = "recognize";
             PaymentAdapter.Candidate candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity,
-                    tree, exported != null && JdPaymentAdapter.textSnapshot(target.identity.packageName, target.activity)
+                    tree, exported != null && jdTextSnapshot(target)
                             ? exported.labels : Collections.emptyMap());
             if (candidate == null) return null;
             if (credentialVersion == 0) return missing(target, candidate, snapshotAt);
@@ -212,6 +217,11 @@ final class PaymentSnapshots implements AutoCloseable {
                 || node.type.endsWith(".PasswordEditText") || node.type.endsWith(".UPPasswordView")
                 || JdPaymentAdapter.password(node.type)
                 || flybird && (node.type.endsWith("EditText") || node.type.endsWith(".FBBorderInput")) || "input_et_password".equals(id))) inputs.add(node.address);
+        }
+        if (JdPaymentAdapter.embeddedCashier(target.identity.packageName, appVersion, target.activity)
+                && exported != null && exported.inputLengths.containsKey(candidate.container)) {
+            inputs.clear();
+            inputs.add(candidate.container);
         }
         if (candidate.editable != null) {
             inputs.clear(); inputs.add(candidate.editable);
