@@ -1,0 +1,97 @@
+package com.surcumference.fingerprint.runtime.storage;
+
+import android.util.AtomicFile;
+import com.surcumference.fingerprint.storage.ConfigContract;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
+import org.json.JSONObject;
+
+public final class RuntimeSettings {
+    private android.content.Context context;
+    public void sensorContext(android.content.Context context) { this.context = context; com.surcumference.fingerprint.sensor.SensorLocation.underDisplay(context); }
+    private final WorkerIdentity owner;
+    private final CredentialStore credentials;
+    private final AtomicFile file;
+    private JSONObject document;
+
+    public RuntimeSettings(WorkerIdentity owner, CredentialStore credentials, File directory) throws Exception {
+        this.owner = owner; this.credentials = credentials;
+        if (owner.uid != android.os.Process.myUid() || !directory.getCanonicalFile().equals(directory.getAbsoluteFile())
+                || android.system.Os.stat(directory.getPath()).st_uid != owner.uid
+                || (android.system.Os.stat(directory.getPath()).st_mode & 0077) != 0)
+            throw new SecurityException("Private worker settings required");
+        file = new AtomicFile(new File(directory, "settings-" + owner.backend.name() + ".json"));
+        if (file.getBaseFile().exists() || new File(file.getBaseFile().getPath() + ".bak").exists()) {
+            if (file.getBaseFile().length() > 65536 || new File(file.getBaseFile().getPath() + ".bak").length() > 65536)
+                throw new IllegalStateException("Settings exceed limit");
+            document = new JSONObject(new String(file.readFully(), StandardCharsets.UTF_8));
+            if (document.getInt("schema") != 1 || document.getInt("uid") != owner.uid
+                    || !owner.backend.name().equals(document.getString("backend")))
+                throw new SecurityException("Settings owner mismatch");
+        } else {
+            JSONObject apps = new JSONObject(), globals = new JSONObject().put("license_agree", false)
+                    .put("auto_update", true).put("show_icon", true);
+            document = new JSONObject().put("schema", 1).put("backend", owner.backend.name()).put("uid", owner.uid)
+                    .put("revision", 0).put("apps", apps).put("globals", globals);
+            save(document);
+        }
+    }
+
+    public synchronized JSONObject read(String pkg) throws Exception {
+        validatePackage(pkg);
+        JSONObject settings = document.getJSONObject("apps").optJSONObject(pkg);
+        settings = settings == null ? ConfigContract.defaults() : new JSONObject(settings.toString());
+        if (context != null) com.surcumference.fingerprint.sensor.SensorLocation.applyDefault(context, settings);
+        JSONObject credential = credentials.read(pkg);
+        boolean present = credential != null && !credential.optBoolean("deleted");
+        settings.put("hasPassword", present).put("credentialVersion", credential == null ? 0 : credential.getLong("version"));
+        if (credential != null) settings.put("requiresReentry", false);
+        if (!present) settings.put("switch_on1", false);
+        return new JSONObject().put("ok", true).put("revision", document.getLong("revision"))
+                .put("passwordProtection", ConfigContract.TEE_FORMAT).put("settings", settings)
+                .put("globals", new JSONObject(document.getJSONObject("globals").toString()))
+                .put("applications", ConfigContract.applications()).put("runtimeEnrollment", true).put("runtimeSharedEnrollment", true)
+                .put("protection", present ? credential.getString("protection") : "NONE");
+    }
+
+    public synchronized boolean enabled(String pkg) throws Exception {
+        JSONObject state = read(pkg);
+        return state.getJSONObject("settings").optBoolean("scope") && state.getJSONObject("globals").optBoolean("license_agree");
+    }
+
+    public synchronized void checkRevision(long expected) throws Exception {
+        if (document.getLong("revision") != expected) throw new IllegalStateException("Configuration changed; refresh and retry");
+    }
+
+    public synchronized JSONObject patch(String pkg, long expected, JSONObject values) throws Exception {
+        validatePackage(pkg); checkRevision(expected);
+        JSONObject next = new JSONObject(document.toString()), globals = next.getJSONObject("globals");
+        JSONObject settings = next.getJSONObject("apps").optJSONObject(pkg);
+        if (settings == null) settings = ConfigContract.defaults();
+        for (Iterator<String> names = values.keys(); names.hasNext();) {
+            String key = names.next(); Object value = values.get(key); ConfigContract.validate(key, value);
+            if (ConfigContract.global(key)) globals.put(key, value); else settings.put(key, value);
+        }
+        if (values.has("fingerprint_icon")) settings.put("fingerprint_icon_auto", false);
+        if (settings.optBoolean("biometric_api")) settings.put("volume_down_monitor_enabled", false);
+        JSONObject credential = credentials.read(pkg);
+        if (settings.optBoolean("switch_on1") && (!globals.optBoolean("license_agree")
+                || credential == null || credential.optBoolean("deleted")))
+            throw new IllegalStateException("Accept the license and set a password first");
+        if (expected >= 9007199254740990L) throw new IllegalStateException("Configuration version exhausted");
+        next.getJSONObject("apps").put(pkg, settings); next.put("revision", expected + 1);
+        save(next); document = next;
+        return read(pkg);
+    }
+
+    private void save(JSONObject value) throws Exception {
+        FileOutputStream output = null;
+        try { output = file.startWrite(); output.write(value.toString().getBytes(StandardCharsets.UTF_8)); file.finishWrite(output); }
+        catch (Exception failure) { file.failWrite(output); throw failure; }
+    }
+    private static void validatePackage(String pkg) {
+        if (!ConfigContract.PACKAGES.contains(pkg)) throw new SecurityException("Unsupported settings target");
+    }
+}

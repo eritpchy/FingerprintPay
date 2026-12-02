@@ -11,7 +11,7 @@ import com.surcumference.fingerprint.R;
 import org.json.JSONObject;
 
 public final class PaymentPasswordGuard {
-    static final String MISSING = "未设置支付密码，请先在指纹支付中设置";
+    static final String MISSING = com.surcumference.fingerprint.storage.ConfigContract.PASSWORD_MISSING_NOTICE;
     static final String INVALID = "支付密码错误或已失效，请在指纹支付中重新设置";
 
     public static boolean ready(Config config, View target) {

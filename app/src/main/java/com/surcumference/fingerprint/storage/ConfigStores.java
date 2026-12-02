@@ -13,37 +13,12 @@ import java.nio.charset.StandardCharsets;
 import org.json.JSONObject;
 
 public final class ConfigStores {
-    private static final Uri VISIBILITY_URI = Uri.parse("content://" + ConfigContract.AUTHORITY + "/runtime");
-    private static boolean visibilityPersisted;
-
-    public static void grantHostVisibility(Context context) {
-        for (String pkg : ConfigContract.PACKAGES) {
-            try {
-                context.getPackageManager().getApplicationInfo(pkg, 0);
-                context.grantUriPermission(pkg, VISIBILITY_URI, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
-                        | android.content.Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-            } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}
-        }
-    }
-
     public static ConfigStore forContext(Context context) {
-        PluginType type;
-        try { type = PluginApp.getCurrentType(); } catch (NullPointerException ignored) { type = PluginType.Xposed; }
-        if (type != PluginType.Xposed) return ConfigStores::socketRequest;
+        if (!com.surcumference.fingerprint.BuildConfig.APPLICATION_ID.equals(context.getPackageName()))
+            throw new SecurityException("Host configuration access is unavailable");
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
-        if (!visibilityPersisted && ConfigContract.PACKAGES.contains(context.getPackageName())) {
-            try {
-                app.getContentResolver().takePersistableUriPermission(VISIBILITY_URI, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                visibilityPersisted = true;
-            } catch (SecurityException ignored) { /* Older management APKs do not offer a grant. */ }
-        }
         return request -> {
-            if (ConfigContract.PACKAGES.contains(context.getPackageName())) {
-                JSONObject local = XposedConfigSnapshot.read(context, request);
-                if (local != null) return local;
-            }
-            Bundle args = new Bundle();
-            args.putString("request", request.toString());
+            Bundle args = new Bundle(); args.putString("request", request.toString());
             Bundle result = app.getContentResolver().call(Uri.parse("content://" + ConfigContract.AUTHORITY), "request", null, args);
             if (result == null) throw new IllegalStateException("Configuration provider unavailable");
             return checked(new JSONObject(result.getString("response", "{}")));

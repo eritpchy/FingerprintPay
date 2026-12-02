@@ -1,0 +1,34 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+
+def catalogue = rootProject.file('config/payment-apps.json')
+def apps = new JsonSlurper().parse(catalogue)
+def legacy = ['com.tencent.mm', 'com.eg.android.AlipayGphone', 'com.taobao.taobao', 'com.tencent.mobileqq', 'com.unionpay']
+if (!(apps instanceof List) || apps.size() < legacy.size() || apps.size() > 30
+        || apps.take(legacy.size()).collect { it.package } != legacy
+        || apps.collect { it.package }.toSet().size() != apps.size())
+    throw new GradleException('Invalid payment catalogue or changed legacy mask order')
+apps.each {
+    if (!(it.package ==~ /[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+/)
+            || !(it.icon ==~ /[a-z]+/) || !['wechat', 'alipay', 'qq', 'unionpay', 'jd'].contains(it.family)
+            || !(it.name instanceof String) || it.name.isEmpty())
+        throw new GradleException('Invalid payment application')
+}
+android.buildFeatures.buildConfig = true
+['package', 'name', 'icon', 'family'].each { key ->
+    android.defaultConfig.buildConfigField('String[]', 'PAYMENT_' + key.toUpperCase(Locale.ROOT),
+            '{' + apps.collect { JsonOutput.toJson(it[key]) }.join(', ') + '}')
+}
+def manifest = layout.buildDirectory.file('generated/payment-manifest/AndroidManifest.xml').get().asFile
+def registry = tasks.register('generatePaymentManifest') {
+    inputs.file(catalogue)
+    outputs.file(manifest)
+    doLast {
+        manifest.parentFile.mkdirs()
+        manifest.text = '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><queries>' + apps.collect {
+            '<package android:name="' + it.package + '"/>'
+        }.join('') + '</queries></manifest>'
+    }
+}
+android.sourceSets.main.manifest.srcFile(manifest)
+tasks.named('preBuild').configure { dependsOn(registry) }

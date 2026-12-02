@@ -3,14 +3,14 @@
   "target": "ES5",
   "files": {
     "LICENSES.txt": {
-      "sourceSha256": "8e12d5e2f9d3c1e4d212fcbf6943db36115376adb908e6735f71a42ad5e72d3c",
-      "sha256": "8e12d5e2f9d3c1e4d212fcbf6943db36115376adb908e6735f71a42ad5e72d3c",
-      "bytes": 4360
+      "sourceSha256": "3a6e853effb138dae3dee0558c3b90adf522e84aedc72d747ebde00009d587ea",
+      "sha256": "3a6e853effb138dae3dee0558c3b90adf522e84aedc72d747ebde00009d587ea",
+      "bytes": 4989
     },
     "app.js": {
-      "sourceSha256": "f494ddc8119e797136694cfa17171ac07730e539aef01704471be88544179309",
-      "sha256": "0eb064aa287c824ea7e7258c87b7dca3fd823023a828e316b3664ffdc8ca65a3",
-      "bytes": 37586
+      "sourceSha256": "a641f1d6c821c23d3ff92a2a935d39b547f99fda2ada5457d573f26a1bd052e5",
+      "sha256": "54d6306e7f812306dc116c0a6b400a5049da755c2db79470cf6ba79ccc048111",
+      "bytes": 37193
     },
     "compat.js": {
       "sourceSha256": "a2897f71d9c1ed191c46fdba26a638bbb7f42dcd06d0dee52e215ec9cd108589",
@@ -27,10 +27,30 @@
       "sha256": "c59f06515b3c6fd534989857b7dd5334d1bd9a688f31c28568fe541d36a9f291",
       "bytes": 2596
     },
+    "icons/alibaba.svg": {
+      "sourceSha256": "81a5c998e1ee7b3f91d077500d8b2d5ee7248af16460103ba1b627113a0b9d8c",
+      "sha256": "81a5c998e1ee7b3f91d077500d8b2d5ee7248af16460103ba1b627113a0b9d8c",
+      "bytes": 14233
+    },
     "icons/alipay.svg": {
       "sourceSha256": "d3db8e44639595db05fa8cd459e9c37b83d936226eae953a75fd802e18fb4c16",
       "sha256": "d3db8e44639595db05fa8cd459e9c37b83d936226eae953a75fd802e18fb4c16",
       "bytes": 1404
+    },
+    "icons/etao.svg": {
+      "sourceSha256": "483352619333e9279417f13c28956b4cd061585ddf46507e9d41e5cc386662a7",
+      "sha256": "483352619333e9279417f13c28956b4cd061585ddf46507e9d41e5cc386662a7",
+      "bytes": 11358
+    },
+    "icons/idlefish.svg": {
+      "sourceSha256": "1f3df68226798b27901320dba796eb090ad0c4e8c59f4525995134da419dd072",
+      "sha256": "1f3df68226798b27901320dba796eb090ad0c4e8c59f4525995134da419dd072",
+      "bytes": 21678
+    },
+    "icons/jd.svg": {
+      "sourceSha256": "64106ee564493e1d32b871309434c8c92fd18b734ec50211c6c5415d473194ec",
+      "sha256": "64106ee564493e1d32b871309434c8c92fd18b734ec50211c6c5415d473194ec",
+      "bytes": 13229
     },
     "icons/qq.svg": {
       "sourceSha256": "1228ea1d731b64c01fae008d68aa41e4f9a5ffb217a14ca303e51ebd24ee039d",
@@ -41,6 +61,11 @@
       "sourceSha256": "3704606600bbd6a01ab417c0b3935efc7effbb98f7a094bbe03540518577506d",
       "sha256": "3704606600bbd6a01ab417c0b3935efc7effbb98f7a094bbe03540518577506d",
       "bytes": 4396
+    },
+    "icons/tmall.svg": {
+      "sourceSha256": "20202d6586be5703226d988dbce8a791628af26b1a9d9dacaf52b8a307421dd1",
+      "sha256": "20202d6586be5703226d988dbce8a791628af26b1a9d9dacaf52b8a307421dd1",
+      "bytes": 23682
     },
     "icons/unionpay.svg": {
       "sourceSha256": "25632b7ef3e8e1f1e62602cd4847d8b0fc08495474f643e3281de78015c5e89a",
@@ -53,9 +78,9 @@
       "bytes": 1342
     },
     "index.html": {
-      "sourceSha256": "005718ac572951f84765b53d5809c25b4fc4106513c12aa55ee28b2d8eaa2c38",
-      "sha256": "ee5d423740bffece9f90604ea200c3949c51d96859a6411c80f5a0093cb870cb",
-      "bytes": 15759
+      "sourceSha256": "921777dc026b18af56e9a24b9144811032ce9c0fb234c66d0f88eb0b44f33a0d",
+      "sha256": "f2813a4d606ab3610dbf1fe38af9b1db0f4726a9b31d14351fa505e6109e2526",
+      "bytes": 15826
     },
     "module-update.js": {
       "sourceSha256": "134cb02b86dedc29b100a8e19a8089420ce07bdec65a51153db856a151b8172c",
@@ -68,9 +93,9 @@
       "bytes": 748912
     },
     "style.css": {
-      "sourceSha256": "e00331cf11646b260af60cd99de42171737312aab445380bab3ee3976af33d0b",
-      "sha256": "fb270d6e21adb5f37ce80d64cac19cc489a560dc80c9ece8a1a182d43715b3c4",
-      "bytes": 12088
+      "sourceSha256": "787c402f7b31ff7d6f0c542320f5534840217d7f63df2d75616c49c11759e0ee",
+      "sha256": "971d850847ea4d6bb76d52602173ab7ec0698e7f4ad810407894c0a252be5ef4",
+      "bytes": 12317
     }
   }
 }

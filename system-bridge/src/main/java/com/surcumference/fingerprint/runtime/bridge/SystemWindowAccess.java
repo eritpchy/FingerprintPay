@@ -1,0 +1,317 @@
+package com.surcumference.fingerprint.runtime.bridge;
+
+import android.graphics.Rect;
+import android.content.Context;
+import android.os.IBinder;
+import android.os.Handler;
+import android.os.IInterface;
+import android.os.ParcelFileDescriptor;
+import android.view.WindowManager;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+
+public final class SystemWindowAccess {
+    private static final Set<String> TARGETS = PaymentApplications.TARGETS;
+    private final Object service, lock;
+    private final Context context;
+    private final int systemUiAppId;
+    private volatile java.util.Map<Integer, Set<String>> enabledUsers = java.util.Collections.emptyMap();
+
+    void enabled(java.util.Map<Integer, Set<String>> users) {
+        java.util.Map<Integer, Set<String>> copy = new java.util.HashMap<>();
+        for (java.util.Map.Entry<Integer, Set<String>> entry : users.entrySet())
+            copy.put(entry.getKey(), java.util.Collections.unmodifiableSet(new HashSet<>(entry.getValue())));
+        enabledUsers = java.util.Collections.unmodifiableMap(copy);
+    }
+
+    private boolean enabled(int uid, String pkg) {
+        Set<String> packages = enabledUsers.get(uid / 100000);
+        return packages != null && packages.contains(pkg);
+    }
+
+    public static final class Window {
+        public final String packageName;
+        public final String activity;
+        public final int uid, displayId, taskId;
+        public final boolean protectTouch;
+        public final IInterface client;
+        public final IBinder token;
+        private final Rect frame;
+
+        private Window(String packageName, String activity, int uid, int displayId, int taskId, IInterface client, Rect frame, boolean protectTouch) {
+            this.packageName = packageName; this.uid = uid; this.displayId = displayId; this.taskId = taskId;
+            this.activity = activity; this.protectTouch = protectTouch;
+            this.client = client; this.token = client.asBinder(); this.frame = new Rect(frame);
+        }
+
+        public Rect frame() { return new Rect(frame); }
+
+        public boolean sameTarget(Window other) {
+            return other != null && token.equals(other.token) && packageName.equals(other.packageName)
+                    && uid == other.uid && displayId == other.displayId && taskId == other.taskId
+                    && protectTouch == other.protectTouch && frame.equals(other.frame);
+        }
+    }
+
+    public SystemWindowAccess() throws ReflectiveOperationException {
+        if (android.os.Process.myUid() != 1000) throw new SecurityException("System process required");
+        service = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "window");
+        if (service == null || !service.getClass().getName().contains("WindowManagerService"))
+            throw new IllegalStateException("Local window service required");
+        context = (Context) Reflection.field(service, "mContext");
+        try { systemUiAppId = context.getPackageManager().getApplicationInfo("com.android.systemui", 0).uid % 100000; }
+        catch (android.content.pm.PackageManager.NameNotFoundException unavailable) { throw new IllegalStateException("SystemUI identity unavailable"); }
+        Object found;
+        try { found = Reflection.field(service, "mGlobalLock"); }
+        catch (NoSuchFieldException legacy) { found = Reflection.field(service, "mWindowMap"); }
+        lock = found;
+    }
+
+    public Window focused(Set<String> enabled) throws ReflectiveOperationException {
+        android.app.KeyguardManager keyguard = (android.app.KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
+        android.os.PowerManager power = (android.os.PowerManager) context.getSystemService(Context.POWER_SERVICE);
+        if (keyguard == null || keyguard.isKeyguardLocked() || power == null || !power.isInteractive()) return null;
+        Window result;
+        synchronized (lock) {
+            Object state = focusedStateLocked();
+            if (state == null) return null;
+            WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(state, "mAttrs");
+            if (!TARGETS.contains(attrs.packageName) || !enabled.contains(attrs.packageName)) return null;
+            boolean visible;
+            try { visible = Boolean.TRUE.equals(Reflection.call(state, "isVisible")); }
+            catch (NoSuchMethodException legacy) { visible = Boolean.TRUE.equals(Reflection.call(state, "isVisibleLw")); }
+            if (!visible) return null;
+            if (((Number) Reflection.field(state, "mGlobalScale")).floatValue() != 1f) return null;
+            int uid = ((Number) Reflection.field(state, "mOwnerUid")).intValue();
+            if (!enabled(uid, attrs.packageName)) return null;
+            Object task;
+            try { task = Reflection.call(state, "getTask"); }
+            catch (NoSuchMethodException legacy) {
+                Object app = Reflection.field(state, "mAppToken");
+                task = app == null ? null : Reflection.field(app, "mTask");
+            }
+            if (task == null) return null;
+            int taskId = ((Number) Reflection.field(task, "mTaskId")).intValue();
+            int displayId = ((Number) Reflection.call(state, "getDisplayId")).intValue();
+            IInterface client = (IInterface) Reflection.field(state, "mClient");
+            Rect frame;
+            try { frame = (Rect) Reflection.call(state, "getFrame"); }
+            catch (NoSuchMethodException legacy) { frame = (Rect) Reflection.field(state, "mFrame"); }
+            if (uid % 100000 < 10000 || taskId < 0 || displayId < 0 || frame.isEmpty()) return null;
+            String activity = String.valueOf(attrs.getTitle());
+            Object record = null;
+            try {
+                record = Reflection.field(state, "mActivityRecord");
+                Object component = record == null ? null : Reflection.field(record, "mActivityComponent");
+                if (component instanceof android.content.ComponentName) activity = ((android.content.ComponentName) component).getClassName();
+            } catch (NoSuchFieldException legacy) { }
+            if (activity.length() > 256) return null;
+            if (JdWindow.verification(attrs.packageName, activity) && !JdWindow.paymentContext(record, task, uid)) return null;
+            boolean fullScreen;
+            try { fullScreen = ((Number) Reflection.call(task, "getWindowingMode")).intValue() == 1; }
+            catch (NoSuchMethodException legacy) {
+                try { fullScreen = Boolean.TRUE.equals(Reflection.field(task, "mFullscreen")); }
+                catch (NoSuchFieldException unavailable) { fullScreen = false; }
+            }
+            result = new Window(attrs.packageName, activity, uid, displayId, taskId, client, frame,
+                    fullScreen && frame.height() > frame.width());
+        }
+        String[] owners = context.getPackageManager().getPackagesForUid(result.uid);
+        if (owners == null || owners.length != 1 || !result.packageName.equals(owners[0])) return null;
+        return result;
+    }
+
+    public boolean focusMissing() throws ReflectiveOperationException {
+        android.app.KeyguardManager keyguard = (android.app.KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
+        android.os.PowerManager power = (android.os.PowerManager) context.getSystemService(Context.POWER_SERVICE);
+        if (keyguard == null || keyguard.isKeyguardLocked() || power == null || !power.isInteractive()) return false;
+        synchronized (lock) { return focusedStateLocked() == null; }
+    }
+
+    public boolean biometricPromptFocused() throws ReflectiveOperationException {
+        android.app.KeyguardManager keyguard = (android.app.KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
+        android.os.PowerManager power = (android.os.PowerManager) context.getSystemService(Context.POWER_SERVICE);
+        if (keyguard == null || keyguard.isKeyguardLocked() || power == null || !power.isInteractive()) return false;
+        int uid;
+        synchronized (lock) {
+            Object state = focusedStateLocked();
+            if (state == null) return false;
+            WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(state, "mAttrs");
+            if (!"com.android.systemui".equals(attrs.packageName) || !"BiometricPrompt".contentEquals(attrs.getTitle())) return false;
+            uid = ((Number) Reflection.field(state, "mOwnerUid")).intValue();
+        }
+        String[] owners = context.getPackageManager().getPackagesForUid(uid);
+        return owners != null && java.util.Arrays.asList(owners).contains("com.android.systemui");
+    }
+
+    public boolean biometricPromptPresent(int display) throws ReflectiveOperationException {
+        synchronized (lock) {
+            java.util.Map<?, ?> map = (java.util.Map<?, ?>) Reflection.field(service, "mWindowMap");
+            for (Object state : map.values()) {
+                WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(state, "mAttrs");
+                if (!"com.android.systemui".equals(attrs.packageName) || !"BiometricPrompt".contentEquals(attrs.getTitle())) continue;
+                int uid = ((Number) Reflection.field(state, "mOwnerUid")).intValue();
+                if (uid % 100000 != systemUiAppId || ((Number) Reflection.call(state, "getDisplayId")).intValue() != display) continue;
+                boolean visible;
+                try { visible = Boolean.TRUE.equals(Reflection.call(state, "isVisible")); }
+                catch (NoSuchMethodException legacy) { visible = Boolean.TRUE.equals(Reflection.call(state, "isVisibleLw")); }
+                if (visible) return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean fingerprintOverlayPresent(int display) throws ReflectiveOperationException {
+        synchronized (lock) {
+            java.util.Map<?, ?> map = (java.util.Map<?, ?>) Reflection.field(service, "mWindowMap");
+            if (map.size() > 2048) throw new IllegalStateException("Window metadata exceeds limit");
+            for (Object state : map.values()) {
+                WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(state, "mAttrs");
+                String title = String.valueOf(attrs.getTitle());
+                if (!"com.android.systemui".equals(attrs.packageName)
+                        || !("OnScreenFingerprintIcon".equals(title) || "OnScreenFingerprintPressedIcon".equals(title)
+                        || "UdfpsControllerOverlay".equals(title) || "UdfpsView".equals(title))
+                        || ((Number) Reflection.field(state, "mOwnerUid")).intValue() % 100000 != systemUiAppId
+                        || ((Number) Reflection.call(state, "getDisplayId")).intValue() != display) continue;
+                boolean visible;
+                try { visible = Boolean.TRUE.equals(Reflection.call(state, "isVisible")); }
+                catch (NoSuchMethodException legacy) { visible = Boolean.TRUE.equals(Reflection.call(state, "isVisibleLw")); }
+                if (visible) return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean registered(Window window) throws ReflectiveOperationException {
+        synchronized (lock) {
+            Object map = Reflection.field(service, "mWindowMap");
+            return Boolean.TRUE.equals(Reflection.call(map, "containsKey", new Class<?>[]{Object.class}, window.token));
+        }
+    }
+
+    android.graphics.Region fingerprintRegion(int display, Rect sensor) throws ReflectiveOperationException {
+        if (sensor == null || sensor.isEmpty()) return null;
+        synchronized (lock) {
+            java.util.Map<?, ?> map = (java.util.Map<?, ?>) Reflection.field(service, "mWindowMap");
+            for (Object state : map.values()) {
+                WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(state, "mAttrs");
+                String title = String.valueOf(attrs.getTitle());
+                if (!"com.android.systemui".equals(attrs.packageName)
+                        || !("UdfpsControllerOverlay".equals(title) || "UdfpsView".equals(title))
+                        || (attrs.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
+                        || ((Number) Reflection.field(state, "mOwnerUid")).intValue() % 100000 != systemUiAppId
+                        || ((Number) Reflection.call(state, "getDisplayId")).intValue() != display
+                        || !Boolean.TRUE.equals(Reflection.call(state, "isVisible"))) continue;
+                android.graphics.Region region = new android.graphics.Region();
+                Reflection.call(state, "getTouchableRegion", new Class<?>[]{android.graphics.Region.class}, region);
+                region.op(sensor, android.graphics.Region.Op.INTERSECT);
+                return region.isEmpty() ? null : region;
+            }
+        }
+        return null;
+    }
+
+    public WindowEvents observe(Handler handler, WindowEvents.Observer observer) throws ReflectiveOperationException {
+        return new WindowEvents(service, handler, observer, this::topology);
+    }
+
+    private Object focusedDisplayLocked() throws ReflectiveOperationException {
+        Object root = Reflection.field(service, "mRoot");
+        Object display;
+        try { display = Reflection.call(root, "getTopFocusedDisplayContent"); }
+        catch (NoSuchMethodException legacy) { display = Reflection.call(root, "getDisplayContent", new Class<?>[]{int.class}, 0); }
+        if (display == null) return null;
+        Object info = Reflection.field(display, "mDisplayInfo");
+        int type = ((Number) Reflection.field(info, "type")).intValue();
+        // A private virtual display must not replace the user's physical input target.
+        if (type == 4 || type == 5)
+            display = Reflection.call(root, "getDisplayContent", new Class<?>[]{int.class}, 0);
+        return display;
+    }
+
+    private Object focusedStateLocked() throws ReflectiveOperationException {
+        if (android.os.Build.VERSION.SDK_INT < 26) return Reflection.field(service, "mCurrentFocus");
+        Object display = focusedDisplayLocked();
+        return display == null ? null : Reflection.field(display, "mCurrentFocus");
+    }
+
+    private Object topology() throws ReflectiveOperationException {
+        synchronized (lock) {
+            Object display = android.os.Build.VERSION.SDK_INT < 26 ? null : focusedDisplayLocked();
+            int id = display == null ? 0 : ((Number) Reflection.call(display, "getDisplayId")).intValue();
+            Object focus = focusedStateLocked();
+            IBinder focused = focus == null ? null : ((IInterface) Reflection.field(focus, "mClient")).asBinder();
+            WindowManager.LayoutParams focusAttrs = focus == null ? null : (WindowManager.LayoutParams) Reflection.field(focus, "mAttrs");
+            if (focusAttrs == null || !enabled(((Number) Reflection.field(focus, "mOwnerUid")).intValue(), focusAttrs.packageName))
+                return Arrays.asList(id, focused);
+            java.util.Map<?, ?> all = (java.util.Map<?, ?>) Reflection.field(service, "mWindowMap");
+            if (all.size() > 2048) throw new IllegalStateException("Window metadata exceeds limit");
+            java.util.Map<IBinder, Object> visible = new java.util.HashMap<>();
+            for (Object window : all.values()) {
+                if (((Number) Reflection.call(window, "getDisplayId")).intValue() != id) continue;
+                boolean shown;
+                try { shown = Boolean.TRUE.equals(Reflection.call(window, "isVisible")); }
+                catch (NoSuchMethodException legacy) { shown = Boolean.TRUE.equals(Reflection.call(window, "isVisibleLw")); }
+                if (!shown) continue;
+                WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(window, "mAttrs");
+                Rect frame;
+                try { frame = (Rect) Reflection.call(window, "getFrame"); }
+                catch (NoSuchMethodException legacy) { frame = (Rect) Reflection.field(window, "mFrame"); }
+                Object layer;
+                try { layer = Reflection.field(window, "mLastLayer"); }
+                catch (NoSuchFieldException legacy) { layer = Reflection.field(window, "mLayer"); }
+                IBinder token = ((IInterface) Reflection.field(window, "mClient")).asBinder();
+                visible.put(token, Arrays.asList(new Rect(frame), attrs.flags, Reflection.field(attrs, "privateFlags"), attrs.type,
+                        attrs.alpha, attrs.dimAmount, layer));
+            }
+            return Arrays.asList(id, focused, visible);
+        }
+    }
+
+    static final class DimTarget {
+        final Object parent;
+        final Rect bounds;
+        final int layerStack, layer;
+        DimTarget(Object parent, Rect bounds, int layerStack, int layer) {
+            this.parent = parent; this.bounds = new Rect(bounds); this.layerStack = layerStack; this.layer = layer;
+        }
+    }
+
+    DimTarget dimTarget(Window window) throws ReflectiveOperationException {
+        synchronized (lock) {
+            java.util.Map<?, ?> map = (java.util.Map<?, ?>) Reflection.field(service, "mWindowMap");
+            Object state = map.get(window.token);
+            if (state == null) throw new IllegalStateException("Dim window removed");
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                Object activity;
+                try { activity = Reflection.field(state, "mActivityRecord"); }
+                catch (NoSuchFieldException legacy) { activity = Reflection.field(state, "mAppToken"); }
+                if (activity == null) throw new IllegalStateException("Dim activity unavailable");
+                Object parent = Reflection.call(activity, "getSurfaceControl");
+                Rect bounds = (Rect) Reflection.call(activity, "getBounds");
+                return new DimTarget(parent, bounds, 0, 0);
+            }
+            Object display = Reflection.call(state, "getDisplayContent");
+            Object info = Reflection.call(display, "getDisplayInfo");
+            int stack = ((Number) Reflection.field(info, "layerStack")).intValue();
+            int layer = ((Number) Reflection.field(Reflection.field(state, "mWinAnimator"), "mAnimLayer")).intValue();
+            if (layer < 0 || layer == Integer.MAX_VALUE) throw new IllegalStateException("Dim layer unavailable");
+            return new DimTarget(null, window.frame(), stack, layer + 1);
+        }
+    }
+
+    public Context context() { return context; }
+
+    public int capture(Window target, Set<String> enabled, ViewDebugChannel channel, ViewDebugChannel.Format format,
+                       ParcelFileDescriptor destination)
+            throws Exception {
+        if (target == null || !target.sameTarget(focused(enabled))) throw new IllegalStateException("Window changed");
+        int bytes = channel.transfer(target.client, format, destination);
+        if (!target.sameTarget(focused(enabled))) {
+            throw new IllegalStateException("Window changed during capture");
+        }
+        return bytes;
+    }
+
+}

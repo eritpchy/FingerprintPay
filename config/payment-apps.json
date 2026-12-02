@@ -1,0 +1,12 @@
+[
+  {"package":"com.tencent.mm","name":"微信","icon":"wechat","family":"wechat"},
+  {"package":"com.eg.android.AlipayGphone","name":"支付宝","icon":"alipay","family":"alipay"},
+  {"package":"com.taobao.taobao","name":"淘宝","icon":"taobao","family":"alipay"},
+  {"package":"com.tencent.mobileqq","name":"QQ","icon":"qq","family":"qq"},
+  {"package":"com.unionpay","name":"云闪付","icon":"unionpay","family":"unionpay"},
+  {"package":"com.taobao.idlefish","name":"闲鱼","icon":"idlefish","family":"alipay"},
+  {"package":"com.tmall.wireless","name":"天猫","icon":"tmall","family":"alipay"},
+  {"package":"com.jingdong.app.mall","name":"京东","icon":"jd","family":"jd"},
+  {"package":"com.taobao.etao","name":"一淘","icon":"etao","family":"alipay"},
+  {"package":"com.alibaba.wireless","name":"阿里巴巴","icon":"alibaba","family":"alipay"}
+]

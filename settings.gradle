@@ -1,4 +1,4 @@
-include ':app', ':3rdparty:FingerprintIdentify:FingerprintIdentifyLib'
+include ':app', ':system-bridge', ':3rdparty:FingerprintIdentify:FingerprintIdentifyLib'
 
 // The FingerprintIdentify root build.gradle contains a deprecated buildscript
 // dependency (com.novoda:bintray-release) that can no longer be resolved after

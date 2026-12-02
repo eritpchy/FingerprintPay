@@ -8,8 +8,8 @@ android {
         applicationId "com.surcumference.fingerprintpay"
         minSdk 23
         targetSdk 37
-        versionCode 73
-        versionName "7.0.5"
+        versionCode 120
+        versionName "8.0.0"
         buildConfigField "String", "APP_PRODUCT_NAME", "\"FingerprintPay\""
     }
 
@@ -72,9 +72,10 @@ project.ext.appInfo = [
 project.ext.moduleFrameworks = ['zygisk']
 
 apply from: rootProject.file('gradle/app-payload.gradle')
-apply from: 'debug.gradle'
 apply from: 'update-json.gradle'
 dependencies {
+    implementation 'net.xdow:fingerprint-location-android:0.4.0'
+    implementation project(':system-bridge')
     implementation project(":3rdparty:FingerprintIdentify:FingerprintIdentifyLib")
     implementation 'com.google.code.gson:gson:2.14.0'
     implementation 'com.squareup.okhttp3:okhttp:5.5.0'

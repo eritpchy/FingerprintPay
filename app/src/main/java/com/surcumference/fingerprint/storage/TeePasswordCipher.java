@@ -20,7 +20,8 @@ public final class TeePasswordCipher {
     public static Cipher encryption(String alias) throws Exception { return encryption(alias, null); }
     public static Cipher encryption(String alias, ProtectionListener listener) throws Exception { return cipher(alias, null, listener); }
     public static Cipher decryption(JSONObject record, String backend, int user, String pkg) throws Exception {
-        String alias = record.getString("keyAlias"), prefix = ConfigContract.teeAlias(backend, user, pkg, "");
+        String alias = record.getString("keyAlias"), prefix = ConfigContract.teeAlias(backend, user,
+                SharedPasswordRecord.shared(record) ? "shared" : pkg, "");
         if (!alias.startsWith(prefix)) throw new SecurityException("Wrong password key owner");
         ConfigContract.validateTeeRecord(record, backend, user, pkg, alias.substring(prefix.length()));
         return cipher(alias, record.getString("iv"), null);
@@ -46,16 +47,27 @@ public final class TeePasswordCipher {
                 + " validity=" + info.getUserAuthenticationValidityDurationSeconds()
                 + " authType=" + (Build.VERSION.SDK_INT >= 30 ? info.getUserAuthenticationType() : -1)
                 + " enrollmentInvalidation=" + (Build.VERSION.SDK_INT >= 24 && info.isInvalidatedByBiometricEnrollment()));
+        validateProtection(info);
+        Cipher cipher = cipher(key, iv);
+        if (listener != null) listener.onProtection(info.isInsideSecureHardware()
+                && info.isUserAuthenticationRequirementEnforcedBySecureHardware());
+        return cipher;
+    }
+    public static boolean hardwareProtected(String alias) throws Exception {
+        KeyStore store = KeyStore.getInstance("AndroidKeyStore"); store.load(null);
+        SecretKey key = (SecretKey) store.getKey(alias, null);
+        if (key == null) throw new java.security.UnrecoverableKeyException("TEE key unavailable");
+        KeyInfo info = (KeyInfo) SecretKeyFactory.getInstance("AES", "AndroidKeyStore").getKeySpec(key, KeyInfo.class);
+        validateProtection(info);
+        return info.isInsideSecureHardware() && info.isUserAuthenticationRequirementEnforcedBySecureHardware();
+    }
+    private static void validateProtection(KeyInfo info) {
         // Software-backed Keystore keys still require the authenticated CryptoObject for each use.
         if (!info.isUserAuthenticationRequired()
                 || info.getUserAuthenticationValidityDurationSeconds() > 0
                 || (Build.VERSION.SDK_INT >= 30 && info.getUserAuthenticationType() != KeyProperties.AUTH_BIOMETRIC_STRONG)
                 || (Build.VERSION.SDK_INT >= 24 && !info.isInvalidatedByBiometricEnrollment()))
             throw new SecurityException("Biometric key protection unavailable");
-        Cipher cipher = cipher(key, iv);
-        if (listener != null) listener.onProtection(info.isInsideSecureHardware()
-                && info.isUserAuthenticationRequirementEnforcedBySecureHardware());
-        return cipher;
     }
     static Cipher cipher(SecretKey key, String iv) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
@@ -64,14 +76,20 @@ public final class TeePasswordCipher {
         return cipher;
     }
     public static JSONObject encrypt(Cipher authorized, String alias, String password) throws Exception {
+        return encrypt(authorized, alias, password, null);
+    }
+    public static JSONObject encrypt(Cipher authorized, String alias, String password, org.json.JSONArray members) throws Exception {
         byte[] plain = password.getBytes(StandardCharsets.UTF_8);
-        try { authorized.updateAAD(alias.getBytes(StandardCharsets.UTF_8));
-            return new JSONObject().put("format", ConfigContract.TEE_FORMAT).put("keyAlias", alias)
-                .put("iv", hex(authorized.getIV())).put("data", hex(authorized.doFinal(plain))); }
+        try {
+            JSONObject result = new JSONObject().put("format", ConfigContract.TEE_FORMAT).put("keyAlias", alias);
+            if (members != null) result.put("members", new org.json.JSONArray(members.toString()));
+            authorized.updateAAD(SharedPasswordRecord.aad(result));
+            return result.put("iv", hex(authorized.getIV())).put("data", hex(authorized.doFinal(plain)));
+        }
         finally { Arrays.fill(plain, (byte) 0); }
     }
     public static String decrypt(Cipher authorized, JSONObject record) throws Exception {
-        authorized.updateAAD(record.getString("keyAlias").getBytes(StandardCharsets.UTF_8));
+        authorized.updateAAD(SharedPasswordRecord.aad(record));
         byte[] plain = authorized.doFinal(unhex(record.getString("data")));
         try { return new String(plain, StandardCharsets.UTF_8); } finally { Arrays.fill(plain, (byte) 0); }
     }

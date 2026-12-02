@@ -23,6 +23,13 @@ public final class LauncherIcon extends BroadcastReceiver {
     }
 
     @Override public void onReceive(Context context, Intent intent) {
-        if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())) restore(new LocalConfigStore(context));
+        if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())) {
+            try {
+                org.json.JSONObject result = com.surcumference.fingerprint.runtime.worker.RuntimeWorker.apk(context).request(
+                        new org.json.JSONObject().put("op", "read").put("user", android.os.Process.myUid() / 100000)
+                                .put("package", "com.tencent.mm"), false);
+                setVisible(context, result.getJSONObject("globals").optBoolean("show_icon", true));
+            } catch (Exception failure) { Log.e("FingerprintPay", "Cannot restore launcher icon"); }
+        }
     }
 }

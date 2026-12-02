@@ -1,0 +1,74 @@
+apply plugin: 'com.android.library'
+
+android {
+    namespace 'com.surcumference.fingerprint.bridge'
+    defaultConfig { minSdk 23 }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+android.sourceSets.main.java.srcDir rootProject.file('sensor/src/main/java')
+dependencies { api 'net.xdow:fingerprint-location-android:0.4.0' }
+apply from: rootProject.file('gradle/android-toolchain.gradle')
+apply from: rootProject.file('gradle/payment-apps.gradle')
+
+androidComponents.onVariants(androidComponents.selector().withBuildType('release')) { variant ->
+    def aar = variant.artifacts.get(com.android.build.api.artifact.SingleArtifact.AAR.INSTANCE)
+    def output = layout.buildDirectory.dir('outputs/bridge')
+    def sdk = androidComponents.sdkComponents.sdkDirectory
+    def bootClasspath = androidComponents.sdkComponents.bootClasspath
+    tasks.register('exportSystemBridge', Exec) {
+        dependsOn(aar)
+        inputs.file(aar)
+        inputs.files(configurations.releaseRuntimeClasspath)
+        outputs.dir(output)
+        doFirst {
+            if (System.getProperty('os.name') != 'Linux') throw new GradleException('Build on the remote Linux builder')
+            def directory = output.get().asFile
+            directory.mkdirs()
+            def classes = new File(directory, 'bridge.jar')
+            new java.util.zip.ZipFile(aar.get().asFile).withCloseable { zip ->
+                def entry = zip.getEntry('classes.jar')
+                if (!entry) throw new GradleException('System bridge classes are missing')
+                zip.getInputStream(entry).withCloseable { stream ->
+                    java.nio.file.Files.copy(stream, classes.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+            def libraries = []
+            configurations.releaseRuntimeClasspath.resolvedConfiguration.resolvedArtifacts.findAll {
+                it.moduleVersion.id.group == 'net.xdow'
+            }.eachWithIndex { artifact, index ->
+                def file = artifact.file
+                if (file.name.endsWith('.aar')) {
+                    def extracted = new File(directory, "sensor-${index}.jar")
+                    new java.util.zip.ZipFile(file).withCloseable { dependency ->
+                        dependency.getInputStream(dependency.getEntry('classes.jar')).withCloseable { stream ->
+                            java.nio.file.Files.copy(stream, extracted.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        }
+                    }
+                    libraries.add(extracted)
+                } else if (file.name.endsWith('.jar')) libraries.add(file)
+            }
+            commandLine([new File(sdk.get().asFile, "build-tools/${android.buildToolsVersion}/d8"),
+                    '--release', '--min-api', '23', '--lib', bootClasspath.get().first().asFile,
+                    '--output', directory, classes] + libraries)
+        }
+        doLast {
+            def directory = output.get().asFile
+            def dex = new File(directory, 'classes.dex')
+            if (!dex.isFile() || dex.length() > 262144 || new File(directory, 'classes2.dex').exists())
+                throw new GradleException('System bridge must fit in one DEX of at most 256 KiB')
+            def bytes = dex.bytes
+            def strings = new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1)
+            def forbidden = ['Lokhttp3/', 'Lcom/google/gson/', 'Landroid/webkit/', 'Ljava/net/',
+                    'Ljavax/crypto/', 'Lcom/surcumference/fingerprint/storage/',
+                    'Lcom/surcumference/fingerprint/runtime/core/', 'Lcom/surcumference/fingerprint/runtime/storage/']
+            if (forbidden.any { strings.contains(it) }) throw new GradleException('Business dependency found in system bridge')
+            def digest = java.security.MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString()
+            def classes = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(96)
+            new File(directory, 'manifest.json').text = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(
+                    [kind: 'system-bridge', minSdk: 23, size: bytes.length, classes: classes, sha256: digest])) + '\n'
+        }
+    }
+}

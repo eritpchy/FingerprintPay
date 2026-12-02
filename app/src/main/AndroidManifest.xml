@@ -8,11 +8,6 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <queries>
-        <package android:name="com.tencent.mm"/>
-        <package android:name="com.eg.android.AlipayGphone"/>
-        <package android:name="com.taobao.taobao"/>
-        <package android:name="com.tencent.mobileqq"/>
-        <package android:name="com.unionpay"/>
         <package android:name="com.topjohnwu.magisk"/>
         <package android:name="io.github.huskydg.magisk"/>
         <package android:name="me.weishu.kernelsu"/>
@@ -20,6 +15,8 @@
         <package android:name="com.sukisu.ultra"/>
         <package android:name="me.bmax.apatch"/>
     </queries>
+
+    <permission android:name="${applicationId}.permission.RUNTIME" android:protectionLevel="signature"/>
 
     <application
         android:name="com.surcumference.fingerprint.XApplication"
@@ -63,9 +60,9 @@
             </intent-filter>
         </activity>
         <activity android:name=".activity.ConfigActivity" android:theme="@style/HomeTheme" android:exported="false"/>
-        <provider android:name=".storage.ConfigProvider" android:authorities="com.surcumference.fingerprintpay.config" android:exported="true">
-            <grant-uri-permission android:path="/runtime"/>
-        </provider>
+        <service android:name=".runtime.worker.RuntimeService" android:exported="true"
+            android:permission="${applicationId}.permission.RUNTIME"/>
+        <provider android:name=".storage.ConfigProvider" android:authorities="com.surcumference.fingerprintpay.config" android:exported="false"/>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="com.surcumference.fingerprintpay.fileprovider"

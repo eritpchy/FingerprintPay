@@ -36,6 +36,11 @@ com.surcumference.fingerprint.plugin.xposed.UnionPayPlugin {
 }
 
 -dontwarn android.os.ServiceManager
+-keep class com.surcumference.fingerprint.runtime.worker.RuntimeWorkerMain { public static void main(java.lang.String[]); }
+-keep class com.surcumference.fingerprint.runtime.bridge.SystemBootstrap { public static void start(java.lang.String); }
+
+# The root worker loads this catalogue without optional application or Xposed classes.
+-keep,allowobfuscation class com.surcumference.fingerprint.bridge.BuildConfig { *; }
 
 # 提高优化等级
 -optimizationpasses 11

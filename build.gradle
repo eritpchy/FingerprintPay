@@ -23,6 +23,10 @@ allprojects {
         }
     }
     repositories {
+        exclusiveContent {
+            forRepository { maven { url 'https://repo.maven.apache.org/maven2' } }
+            filter { includeGroup 'net.xdow' }
+        }
         def REPOSITORY_URL = 'https://maven.aliyun.com/nexus/content/groups/public/'
         all { ArtifactRepository repo ->
             if (repo instanceof MavenArtifactRepository) {

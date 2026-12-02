@@ -37,7 +37,6 @@ public class ConfigActivity extends Activity {
     private Runnable unregisterBack;
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        ConfigStores.grantHostVisibility(this);
         web = new WebView(this);
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setSaveFormData(false);
@@ -148,9 +147,14 @@ public class ConfigActivity extends Activity {
         }
         @JavascriptInterface public int androidUser() { return android.os.Process.myUid() / 100000; }
         @JavascriptInterface public int androidSdk() { return android.os.Build.VERSION.SDK_INT; }
-        @JavascriptInterface public String runtimeStatus(String pkg) {
-            try { return com.surcumference.fingerprint.storage.XposedRuntime.read(ConfigActivity.this, pkg).toString(); }
-            catch (Exception error) { return "{\"state\":\"unknown\"}"; }
+        @JavascriptInterface public String sealPassword(String pkg, int user, long version, String password) {
+            char[] value = password.toCharArray();
+            try {
+                if (user != android.os.Process.myUid() / 100000) throw new SecurityException("Wrong enrollment user");
+                return new JSONObject().put("ok", true).put("sealed",
+                        com.surcumference.fingerprint.runtime.worker.RuntimeWorker.apk(ConfigActivity.this).seal(pkg, version, value)).toString();
+            } catch (Exception failure) { return "{\"ok\":false,\"error\":\"密码录入服务不可用\"}"; }
+            finally { java.util.Arrays.fill(value, '\0'); }
         }
         @JavascriptInterface public String installedApplications() {
             org.json.JSONArray result = new org.json.JSONArray();
@@ -158,6 +162,17 @@ public class ConfigActivity extends Activity {
                 if (getPackageManager().getLaunchIntentForPackage(pkg) != null) result.put(pkg);
             }
             return result.toString();
+        }
+        @JavascriptInterface public String sealSharedPassword(String pkg, int user, long version, String targets, String password) {
+            char[] value = password.toCharArray();
+            try {
+                if (user != android.os.Process.myUid() / 100000 || targets.length() > 4096)
+                    throw new SecurityException("Wrong enrollment user or scope");
+                return new JSONObject().put("ok", true).put("sealed",
+                        com.surcumference.fingerprint.runtime.worker.RuntimeWorker.apk(ConfigActivity.this)
+                                .sealShared(pkg, version, new org.json.JSONArray(targets), value)).toString();
+            } catch (Exception failure) { return "{\"ok\":false,\"error\":\"密码录入服务不可用\"}"; }
+            finally { java.util.Arrays.fill(value, '\0'); }
         }
         @JavascriptInterface public String openDonation(String channel) {
             try { return com.surcumference.fingerprint.util.DonateUtils.openFromSettings(ConfigActivity.this, channel).toString(); }

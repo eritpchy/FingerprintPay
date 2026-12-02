@@ -87,3 +87,15 @@ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
 LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Idle Fish and Tmall app icons: their respective publishers. All rights reserved.
+Sources: https://apps.apple.com/cn/app/id510909506 and https://apps.apple.com/cn/app/id518966501
+Used locally to identify the supported applications.
+
+JD app icon: JD.com. All rights reserved.
+Source: launcher artwork in the installed JD app, version 15.8.50 (102420).
+Used locally to identify the supported application.
+
+Etao and Alibaba app icons: their respective publishers. All rights reserved.
+Source: launcher artwork in installed Etao 10.7.4 and Alibaba 12.22.0.0 Android applications.
+Used locally to identify the supported applications.

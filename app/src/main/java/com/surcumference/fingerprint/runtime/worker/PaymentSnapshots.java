@@ -1,0 +1,238 @@
+package com.surcumference.fingerprint.runtime.worker;
+
+import android.content.Context;
+import android.os.SystemClock;
+import com.surcumference.fingerprint.runtime.core.*;
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+
+final class PaymentSnapshots implements AutoCloseable {
+    private final WindowCapture capture;
+    private final WorkerBridge bridge;
+    private final Context context;
+    private String stage = "idle", inputState = "UNKNOWN";
+    private String failure = "none";
+    private long duration, captureMillis, parseMillis;
+    private long probeMillis, binaryMillis, selectorMillis;
+    private int keyCount;
+    private String lastInput;
+    private long inputRevision;
+    private long appVersion;
+    private WindowIdentity textWindow;
+    private WindowIdentity accessibilityWindow;
+    private PaymentPresentation presentation, paymentPresentation;
+    private Set<String> inputs = Collections.emptySet(), selectors = Collections.emptySet();
+    org.json.JSONObject status() throws org.json.JSONException {
+        return new org.json.JSONObject().put("stage", stage).put("input", inputState).put("keys", keyCount)
+                .put("failure", failure).put("durationMs", duration).put("captureMs", captureMillis).put("parseMs", parseMillis).put("watchProbeMs", probeMillis)
+                .put("watchBinaryMs", binaryMillis).put("selectorReadMs", selectorMillis);
+    }
+    private final NativePaymentAdapter adapter = new NativePaymentAdapter();
+    PaymentSnapshots(WorkerBridge bridge, Context context) {
+        this.bridge = bridge; this.context = context; capture = new WindowCapture(bridge);
+    }
+
+    long watchDelayMillis(boolean confirmingWithdrawal, boolean returning) {
+        return confirmingWithdrawal ? Math.max(0, 100 - binaryMillis)
+                : returning ? Math.max(100, binaryMillis * 2)
+                : Math.max(250, Math.min(750, binaryMillis * 5));
+    }
+
+    void confirmPresentation() { paymentPresentation = presentation; }
+
+    Set<String> controls(String container) {
+        Set<String> result = new HashSet<>(inputs);
+        result.addAll(Arrays.asList(container.split(":")));
+        return java.util.Collections.unmodifiableSet(result);
+    }
+
+    static final class Probe {
+        final PaymentPresentation presentation;
+        final boolean selecting, payment;
+        final PaymentSnapshot snapshot;
+        Probe(PaymentPresentation presentation, boolean selecting, boolean payment) {
+            this(presentation, selecting, payment, null);
+        }
+        Probe(PaymentPresentation presentation, boolean selecting, boolean payment, PaymentSnapshot snapshot) {
+            this.presentation = presentation; this.selecting = selecting; this.payment = payment; this.snapshot = snapshot;
+        }
+    }
+
+    Probe probe(WorkerBridge.Target target, long credentialVersion) throws Exception {
+        long started = SystemClock.elapsedRealtime(); selectorMillis = 0;
+        byte[] encoded = null, text = null;
+        try {
+            int format = JdPaymentAdapter.textSnapshot(target.identity.packageName, target.activity) ? 1 : target.format;
+            encoded = capture.read(target, format);
+            ViewTree tree = format == 0 ? EncodedViewDecoder.decode(encoded)
+                    : TextViewDecoder.decode(encoded, target.frame.left, target.frame.top);
+            PaymentPresentation current = new PaymentPresentation(tree);
+            binaryMillis = SystemClock.elapsedRealtime() - started;
+            PaymentAdapter.Candidate candidate = adapter.recognize(target.identity.packageName, appVersion,
+                    target.activity, tree, Collections.emptyMap());
+            if (current.sameStructure(paymentPresentation) || accessibilityWindow != null
+                    && accessibilityWindow.sameWindow(target.identity)) selectors = Collections.emptySet();
+            else if (candidate != null && !current.sameStructure(presentation)) {
+                long labelsStarted = SystemClock.elapsedRealtime();
+                text = format == 1 ? encoded : capture.read(target, 1);
+                selectors = current.selectors(text);
+                selectorMillis = SystemClock.elapsedRealtime() - labelsStarted;
+            }
+            presentation = current;
+            boolean selecting = current.showsAny(selectors);
+            return new Probe(current, selecting, candidate != null && !selecting,
+                    selecting || candidate == null ? null : credentialVersion == 0 ? missing(target, candidate, started)
+                    : candidate.stableIds ? snapshot(target, candidate, tree, text, started, credentialVersion) : null);
+        } finally {
+            probeMillis = SystemClock.elapsedRealtime() - started;
+            if (encoded != null) Arrays.fill(encoded, (byte) 0);
+            if (text != null && text != encoded) Arrays.fill(text, (byte) 0);
+        }
+    }
+
+    PaymentSnapshot read(WorkerBridge.Target target, long appVersion, long credentialVersion) throws Exception {
+        return read(target, appVersion, credentialVersion, false);
+    }
+
+    PaymentSnapshot read(WorkerBridge.Target target, long appVersion, long credentialVersion, boolean confirming) throws Exception {
+        this.appVersion = appVersion;
+        long started = SystemClock.elapsedRealtime(); stage = "capture"; keyCount = 0; inputState = "UNKNOWN";
+        failure = "none"; captureMillis = parseMillis = 0;
+        long snapshotAt = started;
+        byte[] encoded = null, text = null;
+        try {
+            if (accessibilityWindow != null && !accessibilityWindow.sameWindow(target.identity)) accessibilityWindow = null;
+            boolean accessibility = accessibilityWindow != null && accessibilityWindow.sameWindow(target.identity);
+            int format = !accessibility && (JdPaymentAdapter.textSnapshot(target.identity.packageName, target.activity)
+                    || credentialVersion != 0 && textWindow != null && textWindow.sameWindow(target.identity)) ? 1 : target.format;
+            long capturing = SystemClock.elapsedRealtime();
+            encoded = capture.read(target, format);
+            captureMillis += SystemClock.elapsedRealtime() - capturing;
+            TextViewDecoder.Snapshot exported = format == 1 ? TextViewDecoder.inspect(encoded, target.frame.left, target.frame.top) : null;
+            if (format == 1) text = encoded;
+            stage = "decode";
+            ViewTree tree = exported == null ? EncodedViewDecoder.decode(encoded) : exported.tree;
+            presentation = new PaymentPresentation(tree);
+            stage = "recognize";
+            PaymentAdapter.Candidate candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity,
+                    tree, exported != null && JdPaymentAdapter.textSnapshot(target.identity.packageName, target.activity)
+                            ? exported.labels : Collections.emptyMap());
+            if (candidate == null) return null;
+            if (credentialVersion == 0) return missing(target, candidate, snapshotAt);
+            if ((!candidate.stableIds || candidate.editable != null) && text == null) {
+                if (accessibility) {
+                    stage = "accessibility";
+                    candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity,
+                            tree, accessibilityLabels(target, tree));
+                    snapshotAt = SystemClock.elapsedRealtime();
+                } else {
+                    stage = "text-capture";
+                    textWindow = target.identity;
+                    snapshotAt = SystemClock.elapsedRealtime();
+                    text = capture.read(target, 1);
+                    captureMillis += SystemClock.elapsedRealtime() - snapshotAt;
+                    try {
+                        exported = TextViewDecoder.inspect(text, target.frame.left, target.frame.top);
+                        tree = exported.tree;
+                        presentation = new PaymentPresentation(tree);
+                        candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity, tree, Collections.emptyMap());
+                        if (candidate == null) return null;
+                    } catch (IOException incomplete) {
+                        if (!"com.unionpay".equals(target.identity.packageName) || target.identity.userId != 0
+                                || format != 0 || !"Invalid exported view snapshot".equals(incomplete.getMessage())) throw incomplete;
+                        Arrays.fill(text, (byte) 0); text = null; textWindow = null;
+                        accessibilityWindow = target.identity;
+                        stage = "accessibility";
+                        candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity,
+                                tree, accessibilityLabels(target, tree));
+                        snapshotAt = SystemClock.elapsedRealtime();
+                    }
+                }
+            }
+            if (candidate != null && !candidate.stableIds && candidate.editable == null && exported != null) {
+                stage = "labels";
+                candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity, tree,
+                        exported.labels);
+            }
+            if (candidate == null || !candidate.mapped()) return null;
+            keyCount = candidate.keys.size(); stage = "input-state";
+            return snapshot(target, candidate, tree, text, snapshotAt, credentialVersion, confirming, exported);
+        } catch (Exception error) {
+            StackTraceElement[] trace = error.getStackTrace();
+            failure = error.getClass().getSimpleName();
+            if (error instanceof java.io.IOException && error.getMessage() != null) {
+                String message = error.getMessage().replaceAll("[^A-Za-z0-9 ,:()_-]", "?");
+                failure += ":" + message.substring(0, Math.min(80, message.length()));
+            }
+            for (int i = 0; i < Math.min(2, trace.length); i++)
+                failure += ":" + trace[i].getClassName() + "." + trace[i].getMethodName() + ":" + trace[i].getLineNumber();
+            throw error;
+        } finally {
+            duration = SystemClock.elapsedRealtime() - started;
+            parseMillis = duration - captureMillis;
+            if (encoded != null) Arrays.fill(encoded, (byte) 0);
+            if (text != null && text != encoded) Arrays.fill(text, (byte) 0);
+        }
+    }
+    private Map<String, Character> accessibilityLabels(WorkerBridge.Target target, ViewTree tree) throws IOException {
+        Map<String, Character> labels = UnionPayAccessibility.labels(context, tree);
+        WorkerBridge.Target current = bridge.target();
+        if (current == null || !target.identity.equals(current.identity)) throw new IOException("UnionPay window changed during accessibility read");
+        return labels;
+    }
+    private PaymentSnapshot missing(WorkerBridge.Target target, PaymentAdapter.Candidate candidate, long started) {
+        inputs = candidate.editable == null ? Collections.emptySet() : Collections.singleton(candidate.editable);
+        stage = "missing-credential"; keyCount = candidate.keys.size(); inputState = "UNKNOWN";
+        return new PaymentSnapshot(target.identity, candidate.container + ":" + candidate.keyboard, started, 0, 0,
+                PaymentSnapshot.InputState.UNKNOWN, Collections.emptyMap(), target.frame.height() > target.frame.width(), false);
+    }
+
+    private PaymentSnapshot snapshot(WorkerBridge.Target target, PaymentAdapter.Candidate candidate, ViewTree tree,
+                                     byte[] text, long started, long credentialVersion) throws Exception {
+        return snapshot(target, candidate, tree, text, started, credentialVersion, false, null);
+    }
+
+    private PaymentSnapshot snapshot(WorkerBridge.Target target, PaymentAdapter.Candidate candidate, ViewTree tree,
+                                     byte[] text, long started, long credentialVersion, boolean confirming, TextViewDecoder.Snapshot exported) throws Exception {
+        Set<String> inputs = new HashSet<>();
+        for (int i = 0; i < tree.nodes.size(); i++) {
+            ViewTree.Node node = tree.nodes.get(i);
+            boolean visible = true, flybird = false;
+            for (int at = i; at >= 0; at = tree.nodes.get(at).parent) {
+                ViewTree.Node ancestor = tree.nodes.get(at);
+                visible &= ancestor.number("misc:visibility", -1) == 0;
+                flybird |= ancestor.type.endsWith(".FBBorderInput");
+            }
+            String id = node.resource.substring(node.resource.lastIndexOf('/') + 1);
+            if (visible && (node.type.endsWith(".TenpaySecureEditText")
+                || node.type.endsWith(".PasswordEditText") || node.type.endsWith(".UPPasswordView")
+                || JdPaymentAdapter.password(node.type)
+                || flybird && (node.type.endsWith("EditText") || node.type.endsWith(".FBBorderInput")) || "input_et_password".equals(id))) inputs.add(node.address);
+        }
+        if (candidate.editable != null) {
+            inputs.clear(); inputs.add(candidate.editable);
+        }
+        Integer observedLength = exported != null && inputs.size() == 1 ? exported.inputLengths.get(inputs.iterator().next()) : null;
+        int length = exported != null ? observedLength == null ? -1 : observedLength
+                : text == null ? -1 : ExportedInputState.inspect(text, inputs).length;
+        PaymentSnapshot.InputState input = length < 0 ? PaymentSnapshot.InputState.UNKNOWN
+                : length == 0 ? PaymentSnapshot.InputState.EMPTY : PaymentSnapshot.InputState.NONEMPTY;
+        if (candidate.editable != null && (confirming ? input != PaymentSnapshot.InputState.NONEMPTY : input != PaymentSnapshot.InputState.EMPTY)) return null;
+        if (JdPaymentAdapter.accepts(target.identity.packageName, target.activity) && input != PaymentSnapshot.InputState.EMPTY) return null;
+        PaymentSnapshot.Key confirmation = candidate.editable == null ? null
+                : exported != null ? AlipayConfirmation.resolve(tree, candidate.editable, candidate.keyboard, exported.confirmations, confirming)
+                : AlipayConfirmation.resolve(tree, candidate.editable, candidate.keyboard, text, confirming);
+        java.util.Map<Character, PaymentSnapshot.Key> keys = candidate.editable == null ? candidate.keys : EditableKeys.mapping(candidate.editable);
+        inputState = input.name(); keyCount = keys.size(); stage = "ready";
+        this.inputs = inputs;
+        String inputIdentity = target.identity.windowId + ":" + new java.util.TreeSet<>(inputs);
+        if (!inputIdentity.equals(lastInput)) { lastInput = inputIdentity; inputRevision++; }
+        return new PaymentSnapshot(target.identity, candidate.container + ":" + candidate.keyboard, started, inputRevision,
+                credentialVersion, input, keys, target.frame.height() > target.frame.width(), false, length, candidate.keyCadence(), candidate.keyboardBounds, confirmation);
+    }
+    @Override public void close() { capture.close(); }
+}

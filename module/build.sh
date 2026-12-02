@@ -16,8 +16,8 @@ esac
 VERSION_NAME=$(sed -n 's/.*versionName "\([^"]*\)".*/\1/p' ../app/build.gradle | head -1)
 VERSION_CODE=$(sed -n 's/.*versionCode \([0-9]*\).*/\1/p' ../app/build.gradle | head -1)
 bash build-sodium.sh
-bash ../gradlew -p .. ":app:export${PAYLOAD_VARIANT}Payload"
-python3 prepare-payload.py "../app/build/outputs/payload/${PAYLOAD_VARIANT,,}/payload.apk" build/payload
+bash ../gradlew -p .. ":app:export${PAYLOAD_VARIANT}Payload" :system-bridge:exportSystemBridge
+python3 prepare-payload.py "../app/build/outputs/payload/${PAYLOAD_VARIANT,,}/payload.apk" build/payload ../system-bridge/build/outputs/bridge/classes.dex
 python3 - "$FINGERPRINT_ROOT" "$MODULE_TEMPLATE" "$FRAMEWORK" "$MODULE_LIB_NAME" <<'PY'
 import pathlib,shutil,sys
 root,out,framework,name=sys.argv[1:];root=pathlib.Path(root);out=pathlib.Path(out)
@@ -43,6 +43,7 @@ for p in (root/'module/src/common').iterdir():shutil.copy2(p,mod/p.name)
 (mod/'customize.sh').write_text('FRAMEWORK='+framework+'\nMODULE_LIB_NAME='+name+'\n'+(root/'module/src/installer/customize.sh').read_text())
 shutil.copytree(root/'module/webui/dist',mod/'webroot',dirs_exist_ok=True)
 shutil.copy2(root/'module/build/payload/resources.apk',mod/'resources.apk')
+shutil.copy2(root/'module/build/payload/worker.jar',mod/'worker.jar')
 shutil.copy2(root/'module/build/payload/manifest.json',mod/'payload-manifest.json')
 PY
 "$MODULE_TEMPLATE/gradlew" -p "$MODULE_TEMPLATE" "$MODULE_GRADLE_TASK" -PfingerprintRoot="$FINGERPRINT_ROOT" \

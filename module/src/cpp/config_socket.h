@@ -32,7 +32,7 @@ inline bool frame(int fd, std::string& value, bool send_data) {
 inline int connect_store() {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    timeval timeout{1, 500000};
+    timeval timeout{5, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     sockaddr_un addr{}; addr.sun_family = AF_UNIX;

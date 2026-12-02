@@ -69,16 +69,13 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
             into 'bin'
         }
         doLast {
-            def resources = file("$magiskDir/resources.apk")
-            def resourceHash = MessageDigest.getInstance('SHA-256').digest(resources.bytes).encodeHex().toString()
-            def expectedHash = '"sha256":"' + resourceHash + '"'
-            fileTree("$magiskDir/lib").matching { include '**/*.so' }.each { library ->
-                if (!new String(library.bytes, java.nio.charset.StandardCharsets.ISO_8859_1).contains(expectedHash)) {
-                    throw new GradleException("Native resource hash mismatch: ${library.name}")
-                }
-            }
+            def manifest = new groovy.json.JsonSlurper().parse(file("$magiskDir/payload-manifest.json"))
+            def worker = file("$magiskDir/worker.jar")
+            def expected = manifest.find { it.name == 'worker.jar' }
+            if (!expected || worker.length() != expected.size ||
+                    MessageDigest.getInstance('SHA-256').digest(worker.bytes).encodeHex().toString() != expected.sha256)
+                throw new GradleException('Independent worker hash mismatch')
             file("$magiskDir/description.original").text = metadata.description + "\n"
-            if (variant.buildType == 'debug') file("$magiskDir/debug-file-dex").text = "1\n"
             fileTree("$magiskDir").visit { f ->
                 if (f.directory) return
 
