@@ -24,6 +24,8 @@ allprojects {
             forRepository { maven { url 'https://repo.maven.apache.org/maven2' } }
             filter { includeGroup 'io.github.libxposed'; includeGroup 'net.xdow'; includeGroup 'org.lsposed.hiddenapibypass' }
         }
+        google()
+        mavenCentral()
         def REPOSITORY_URL = 'https://maven.aliyun.com/nexus/content/groups/public/'
         all { ArtifactRepository repo ->
             if (repo instanceof MavenArtifactRepository) {
@@ -39,8 +41,6 @@ allprojects {
         }
         maven { url 'https://oss.sonatype.org/content/repositories/snapshots/' }
 
-        google()
-        mavenCentral()
         maven { url "https://jitpack.io" }
     }
 }
