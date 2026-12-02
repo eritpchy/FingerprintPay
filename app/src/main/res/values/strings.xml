@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">Fingerprint pay</string>
-    <string name="app_description">Enable fingerprint pay for WeChat, QQ, Alipay, Taobao</string>
+    <string name="app_description">Fingerprint payment for WeChat, Alipay, Taobao, QQ, and UnionPay</string>
 </resources>
