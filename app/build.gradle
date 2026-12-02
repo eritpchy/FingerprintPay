@@ -8,8 +8,8 @@ android {
         applicationId "com.surcumference.fingerprintpay"
         minSdk 23
         targetSdk 37
-        versionCode 134
-        versionName "7.1.0"
+        versionCode 135
+        versionName "7.1.1"
         buildConfigField "String", "APP_PRODUCT_NAME", "\"FingerprintPay\""
     }
 
@@ -75,7 +75,7 @@ apply from: rootProject.file('gradle/app-payload.gradle')
 apply from: 'debug.gradle'
 apply from: 'update-json.gradle'
 dependencies {
-    implementation 'net.xdow:fingerprint-location-android:0.5.0'
+    implementation 'net.xdow:fingerprint-location-android:0.6.0'
     implementation 'net.xdow:fingerprint-identify:1.3.0'
     implementation 'org.lsposed.hiddenapibypass:hiddenapibypass:6.2'
     implementation 'com.google.code.gson:gson:2.14.0'
