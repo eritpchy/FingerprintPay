@@ -258,6 +258,10 @@ public final class SystemBiometric {
                     case "onAuthenticationSucceeded": finish(request, Integer.valueOf(2).equals(values[0]), 0); break;
                     case "onError": finish(request, false, ((Number) values[1]).intValue()); break;
                     case "onDialogDismissed": finish(request, false, 5); break;
+                    case "onSessionStarted":
+                        if (!requestIds || !Long.valueOf(request.id).equals(values[0])) finish(request, false, 1);
+                        break;
+                    case "onStyleUpdated": case "onHostTokenAvailable": break;
                     case "onAuthenticationFailed": case "onAcquired": case "onSystemEvent": break;
                     default: finish(request, false, 1);
                 }

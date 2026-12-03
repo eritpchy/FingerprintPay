@@ -119,26 +119,29 @@ public final class SystemBootstrap extends Binder {
             windows = new SystemWindowAccess();
             dimmer = new PaymentDimmer(handler);
             guard = new TouchGuard(this::windowRevision, ended -> handler.post(() -> protectionEnded(ended)));
-            String capabilityCode = null;
-            try { input = new SystemInputDispatcher(); }
-            catch (ReflectiveOperationException | RuntimeException unavailable) {
-                capabilityCode = "FP-INPUT-INIT";
-                reportUnavailable(capabilityCode, unavailable);
-                input = null;
-            }
-            try { biometric = new SystemBiometric(windows.context()); }
-            catch (ReflectiveOperationException | RuntimeException unavailable) {
-                if (unavailable instanceof SystemBiometric.MissingServiceException
-                        && !RuntimeProtocol.supportsSystemFingerprintPrompt()
-                        && windows.context().getPackageManager().hasSystemFeature("android.hardware.fingerprint")
-                        && ++fingerprintChecks < 30) {
-                    handler.postDelayed(this::initialize, 500);
-                    return;
+            String capabilityCode = "FP-BIO-ANDROID11";
+            if (android.os.Build.VERSION.SDK_INT != android.os.Build.VERSION_CODES.R) {
+                capabilityCode = null;
+                try { input = new SystemInputDispatcher(); }
+                catch (ReflectiveOperationException | RuntimeException unavailable) {
+                    capabilityCode = "FP-INPUT-INIT";
+                    reportUnavailable(capabilityCode, unavailable);
+                    input = null;
                 }
-                String code = unavailable instanceof SystemBiometric.MissingServiceException ? "FP-BIO-MISSING" : "FP-BIO-INIT";
-                reportUnavailable(code, unavailable);
-                capabilityCode = capabilityCode == null ? code : capabilityCode + ", " + code;
-                biometric = null;
+                try { biometric = new SystemBiometric(windows.context()); }
+                catch (ReflectiveOperationException | RuntimeException unavailable) {
+                    if (unavailable instanceof SystemBiometric.MissingServiceException
+                            && !RuntimeProtocol.supportsSystemFingerprintPrompt()
+                            && windows.context().getPackageManager().hasSystemFeature("android.hardware.fingerprint")
+                            && ++fingerprintChecks < 30) {
+                        handler.postDelayed(this::initialize, 500);
+                        return;
+                    }
+                    String code = unavailable instanceof SystemBiometric.MissingServiceException ? "FP-BIO-MISSING" : "FP-BIO-INIT";
+                    reportUnavailable(code, unavailable);
+                    capabilityCode = capabilityCode == null ? code : capabilityCode + ", " + code;
+                    biometric = null;
+                }
             }
             if (backends == 3) setState(RuntimeProtocol.CONFLICT, null);
             else setState(capabilityCode == null ? RuntimeProtocol.ACTIVE : RuntimeProtocol.UNSUPPORTED, capabilityCode);
