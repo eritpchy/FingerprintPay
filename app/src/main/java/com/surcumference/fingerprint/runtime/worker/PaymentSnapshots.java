@@ -2,6 +2,7 @@ package com.surcumference.fingerprint.runtime.worker;
 
 import android.content.Context;
 import android.os.SystemClock;
+import com.surcumference.fingerprint.runtime.bridge.ViewDebugChannel;
 import com.surcumference.fingerprint.runtime.core.*;
 import java.io.IOException;
 import java.util.Arrays;
@@ -97,7 +98,7 @@ final class PaymentSnapshots implements AutoCloseable {
 
     private static long captureTimestamp(int format, long started) {
         // The legacy text dump streams its hierarchy. The bridge validates focus and revision again when it finishes.
-        return format == 1 && android.os.Build.VERSION.SDK_INT < 28 ? SystemClock.elapsedRealtime() : started;
+        return format == 1 && ViewDebugChannel.usesLegacyTextExport() ? SystemClock.elapsedRealtime() : started;
     }
 
     private boolean jdTextSnapshot(WorkerBridge.Target target) {
