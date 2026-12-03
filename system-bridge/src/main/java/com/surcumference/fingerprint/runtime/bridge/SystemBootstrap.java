@@ -554,7 +554,7 @@ public final class SystemBootstrap extends Binder {
                                     guard.suspend(requestedLease, biometric.presentation(presentation) != RuntimeProtocol.PROMPT_SYSTEM); prompt = true;
                                 }
                                 biometric.authenticate(worker, user, operation, title, presentation, leaseWindow == null ? 0 : leaseWindow.displayId,
-                                        leaseWindow == null ? "android" : leaseWindow.packageName, new SystemBiometric.Result() {
+                                        leaseWindow != null ? leaseWindow.packageName : topActivityPackage(), new SystemBiometric.Result() {
                                     public void completed(boolean success, int error) {
                                         guard.sensorRegion(requestedLease, null, 0);
                                         handler.post(() -> completeAuthentication(callback, requestedLease, success, error, SystemClock.elapsedRealtime() + 2000));
@@ -694,6 +694,19 @@ public final class SystemBootstrap extends Binder {
         }
 
         private boolean usesPaymentDim() { return leaseWindow != null && leaseWindow.protectTouch && PACKAGES[0].equals(leaseWindow.packageName); }
+
+        // Android 11 only accepts a result whose opPackageName equals the top activity; without a payment
+        // lease (enrollment/save) resolve it from the same source the framework guard reads so the match holds.
+        private String topActivityPackage() {
+            if (android.os.Build.VERSION.SDK_INT != android.os.Build.VERSION_CODES.R) return "android";
+            try {
+                Object atm = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null);
+                java.util.List<?> tasks = (java.util.List<?>) Reflection.call(atm, "getTasks", new Class<?>[]{int.class}, 1);
+                if (tasks == null || tasks.isEmpty()) return "android";
+                android.content.ComponentName top = (android.content.ComponentName) Reflection.field(tasks.get(0), "topActivity");
+                return top == null ? "android" : top.getPackageName();
+            } catch (ReflectiveOperationException | RuntimeException unavailable) { return "android"; }
+        }
 
         void completeAuthentication(IBinder callback, TouchGuard.Session expected, boolean success, int error, long until) {
             if (expected == null) { authResult(callback, success, error); return; }

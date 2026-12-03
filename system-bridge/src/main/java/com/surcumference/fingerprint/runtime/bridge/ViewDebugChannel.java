@@ -28,6 +28,10 @@ public final class ViewDebugChannel {
         } catch (ReflectiveOperationException unavailable) { return Format.TEXT; }
     }
 
+    public static boolean usesLegacyTextExport() {
+        return android.os.Build.VERSION.SDK_INT < 30;
+    }
+
     public int transfer(IInterface client, Format format, ParcelFileDescriptor destination) throws IOException {
         if (Looper.getMainLooper() != null && Looper.myLooper() == Looper.getMainLooper())
             throw new IOException("Window capture requires a worker thread");
@@ -42,7 +46,7 @@ public final class ViewDebugChannel {
             originalFlags = Os.fcntlInt(destination.getFileDescriptor(), OsConstants.F_GETFL, 0);
             Os.fcntlInt(destination.getFileDescriptor(), OsConstants.F_SETFL, originalFlags | OsConstants.O_NONBLOCK);
             pipe = ParcelFileDescriptor.createPipe();
-            int timeout = format == Format.TEXT && android.os.Build.VERSION.SDK_INT < 28 ? LEGACY_TEXT_TIMEOUT_MS : TIMEOUT_MS;
+            int timeout = format == Format.TEXT && usesLegacyTextExport() ? LEGACY_TEXT_TIMEOUT_MS : TIMEOUT_MS;
             long deadline = SystemClock.elapsedRealtime() + timeout;
             Reflection.call(client, "executeCommand", new Class<?>[]{String.class, String.class, ParcelFileDescriptor.class},
                     format == Format.ENCODED ? "DUMP_ENCODED" : "DUMP", "", pipe[1]);

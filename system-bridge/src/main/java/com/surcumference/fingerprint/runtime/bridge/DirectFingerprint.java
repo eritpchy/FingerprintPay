@@ -80,7 +80,10 @@ final class DirectFingerprint implements AutoCloseable {
 
     void authenticate(long operation, int user, int sensor, String packageName, Result result) throws Exception {
         if (packageName == null || packageName.isEmpty()) throw new IllegalArgumentException("Authentication package required");
-        opPackageName = legacyAuthenticate == null ? packageName : "android";
+        // Android 11 discards a successful result unless opPackageName matches the top activity
+        // (AuthenticationClient.onAuthenticated background-auth guard, b/159249069); older releases lack
+        // that guard, so the legacy path kept using "android" there.
+        opPackageName = legacyAuthenticate == null || Build.VERSION.SDK_INT >= 30 ? packageName : "android";
         Binder callbackBinder = new Binder();
         Object callback = Proxy.newProxyInstance(receiver.getClassLoader(), new Class<?>[]{receiver}, (proxy, method, args) -> {
             switch (method.getName()) {

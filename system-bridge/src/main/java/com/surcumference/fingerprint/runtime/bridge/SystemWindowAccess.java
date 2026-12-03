@@ -35,6 +35,14 @@ public final class SystemWindowAccess {
         catch (NoSuchMethodException legacy) { return (Integer) Reflection.field(state, "mOwnerUid"); }
     }
 
+    private static Rect windowFrame(Object state) throws ReflectiveOperationException {
+        try { return (Rect) Reflection.call(state, "getFrame"); }
+        catch (NoSuchMethodException legacy) {
+            try { return (Rect) Reflection.call(state, "getFrameLw"); }
+            catch (NoSuchMethodException fieldOnly) { return (Rect) Reflection.field(state, "mFrame"); }
+        }
+    }
+
     public static final class Window {
         public final String packageName;
         public final String activity;
@@ -100,9 +108,7 @@ public final class SystemWindowAccess {
             int taskId = ((Number) Reflection.field(task, "mTaskId")).intValue();
             int displayId = ((Number) Reflection.call(state, "getDisplayId")).intValue();
             IInterface client = (IInterface) Reflection.field(state, "mClient");
-            Rect frame;
-            try { frame = (Rect) Reflection.call(state, "getFrame"); }
-            catch (NoSuchMethodException legacy) { frame = (Rect) Reflection.field(state, "mFrame"); }
+            Rect frame = windowFrame(state);
             if (uid % 100000 < 10000 || taskId < 0 || displayId < 0 || frame.isEmpty()) return null;
             String activity = String.valueOf(attrs.getTitle());
             Object record = null;
@@ -272,9 +278,7 @@ public final class SystemWindowAccess {
                 catch (NoSuchMethodException legacy) { shown = Boolean.TRUE.equals(Reflection.call(window, "isVisibleLw")); }
                 if (!shown) continue;
                 WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(window, "mAttrs");
-                Rect frame;
-                try { frame = (Rect) Reflection.call(window, "getFrame"); }
-                catch (NoSuchMethodException legacy) { frame = (Rect) Reflection.field(window, "mFrame"); }
+                Rect frame = windowFrame(window);
                 Object layer;
                 try { layer = Reflection.field(window, "mLastLayer"); }
                 catch (NoSuchFieldException legacy) { layer = Reflection.field(window, "mLayer"); }
