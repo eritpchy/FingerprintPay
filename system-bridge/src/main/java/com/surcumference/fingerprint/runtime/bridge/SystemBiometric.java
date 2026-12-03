@@ -50,12 +50,17 @@ public final class SystemBiometric {
         @Override public void binderDied() { handler.post(() -> finish(this, false, 5)); }
     }
 
+    static final class MissingServiceException extends IllegalStateException {
+        MissingServiceException() { super("Local biometric service unavailable"); }
+    }
+
     public SystemBiometric(Context context) throws ReflectiveOperationException {
         if (android.os.Process.myUid() != 1000) throw new SecurityException("System process required");
         this.context = context;
         com.surcumference.fingerprint.sensor.SensorLocation.underDisplay(context);
         Object binder = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "biometric");
-        if (binder == null || !binder.getClass().getName().startsWith("com.android.server.biometrics.BiometricService$"))
+        if (binder == null) throw new MissingServiceException();
+        if (!binder.getClass().getName().startsWith("com.android.server.biometrics.BiometricService$"))
             throw new IllegalStateException("Local biometric service unavailable");
         service = Reflection.field(binder, "this$0");
         handler = (Handler) Reflection.field(service, "mHandler");

@@ -52,6 +52,25 @@
    7.0.0 起不再提供应用内设置菜单，请在 Root 管理器中打开模块 WebUI，或打开“指纹支付”应用进行配置。
 2. Magisk 没有 WebUI 入口怎么办？\
    可安装 [WebUI-X-Portable](https://github.com/MMRLApp/WebUI-X-Portable) 或[KsuWebUI](https://github.com/KOWX712/KsuWebUIStandalone/releases)（Android 8.0+），授予 Root 权限后选择“Zygisk - 指纹支付”进行配置。
+3. Android 8.1 从 7.1.1 升级到 8.0.0 预览版后，WebUI 显示“指纹支付服务连接中断”怎么办？\
+   8.0.0 的系统认证依赖新版 Android 生物认证服务。原先使用 7.1.1 正常的设备，可从 [7.1.1 发布页](https://github.com/eritpchy/FingerprintPay/releases/tag/7.1.1-ci) 下载 Zygisk 模块 ZIP，在 Root 管理器中直接覆盖安装并重启。保留现有模块数据，重启后在 WebUI 确认版本为 7.1.1 并核对应用设置。
+
+### WebUI 运行时诊断码
+
+反馈运行时错误时，请附上警告卡片上的完整诊断码。多个能力同时异常时，卡片会列出多个码。系统桥接尚未连接时，启动阶段的具体错误可在系统日志的 `FingerprintPay` 标签下查看。
+
+| 诊断码 | 含义 |
+| --- | --- |
+| `FP-BIO-MISSING` | 系统未提供运行时需要的生物认证服务，见上面的 Android 8.1 问题。 |
+| `FP-BIO-INIT` / `FP-INPUT-INIT` | 分别表示初始化生物认证接口、系统输入接口失败。 |
+| `FP-WINDOW-OBSERVE` / `FP-WINDOW-READ` | 分别表示配置支付窗口监听失败、处理窗口变化失败。 |
+| `FP-BRIDGE-WAIT` / `FP-HANDSHAKE` / `FP-BRIDGE-LOST` | 分别表示尚未连上系统桥接、握手失败、已建立的连接中断。 |
+| `FP-BOOT-TIMEOUT` / `FP-WINDOW-TIMEOUT` | 分别表示等待系统启动完成、等待窗口服务就绪超时。 |
+| `FP-BRIDGE-INIT` / `FP-DISPATCH` | 分别表示桥接启动异常、桥接线程处理消息异常。 |
+| `FP-CONFIG-HOST` / `FP-CONFIG-ROOT` / `FP-CONFIG-EXEC` | 分别检查 WebUI 宿主接口、Root 授权、配置程序执行权限。 |
+| `FP-CONFIG-MISSING` / `FP-CONFIG-CONNECT` / `FP-CONFIG-TIMEOUT` | 分别表示配置程序缺失、配置服务连接失败、命令超时。 |
+| `FP-STATUS-READ` / `FP-STATUS-REJECTED` / `FP-STATUS-FORMAT` | 分别表示状态请求未完成、服务返回失败、响应格式无效。 |
+| `FP-UNSUPPORTED` / `FP-FAILED` | 运行时报告能力不足或失败，当前响应没有提供更具体的原因。 |
 
 ## 致谢
 * [Magisk](https://github.com/topjohnwu/Magisk)

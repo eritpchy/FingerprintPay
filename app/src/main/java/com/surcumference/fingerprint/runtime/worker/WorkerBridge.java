@@ -22,6 +22,7 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
     private final Runnable invalidated;
     private volatile IBinder remote;
     private volatile int systemPid = -1, state = RuntimeProtocol.STARTING;
+    private String diagnosticCode;
     private volatile boolean enrollmentAvailable;
     private final long startedAt = android.os.SystemClock.elapsedRealtime();
     public interface Windows { void changed(Target target); default void closed(IBinder window) { } }
@@ -88,7 +89,9 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
                     int next = data.readInt(); boolean available = data.readInt() == 1;
                     if (data.dataAvail() != 0) return false;
                     post(source, caller, () -> {
-                        state = next; enrollmentAvailable = available && next != RuntimeProtocol.CONFLICT && next != RuntimeProtocol.FAILED;
+                        setState(next, next == RuntimeProtocol.UNSUPPORTED || next == RuntimeProtocol.FAILED
+                                ? readDiagnostic(source, next) : null);
+                        enrollmentAvailable = available && next != RuntimeProtocol.CONFLICT && next != RuntimeProtocol.FAILED;
                         if (!enrollmentAvailable) { cancel(); invalidated.run(); }
                     });
                 } else if (code == RuntimeProtocol.CANCELED) {
@@ -135,19 +138,42 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
             peer.linkToDeath(nextDeath, 0);
             call(peer, RuntimeProtocol.HELLO, data -> { data.writeLong(challenge); data.writeInt(enabled); }, reply -> { });
             disconnected(remote);
-            remote = peer; death = nextDeath; systemPid = pid; state = RuntimeProtocol.STARTING;
+            remote = peer; death = nextDeath; systemPid = pid; setState(RuntimeProtocol.STARTING, null);
             connectionChanged.run();
         } catch (Exception unavailable) {
             try { peer.unlinkToDeath(nextDeath, 0); } catch (RuntimeException ignored) { }
-            android.util.Log.w("FingerprintPay", "Worker handshake unavailable: " + unavailable.getClass().getSimpleName());
+            if (remote == null) setState(state, "FP-HANDSHAKE");
+            android.util.Log.w("FingerprintPay", "FP-HANDSHAKE: " + unavailable.getClass().getSimpleName());
         }
     }
 
-    public JSONObject status() throws Exception {
+    private String readDiagnostic(IBinder source, int expectedState) {
+        Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(RuntimeProtocol.BRIDGE);
+            if (!source.transact(RuntimeProtocol.STATUS, data, reply, 0)) return null;
+            reply.readException();
+            int reportedState = reply.readInt();
+            reply.readInt();
+            // Older bridges end the status reply after the enrollment flag.
+            return reportedState == expectedState && reply.dataAvail() > 0 ? reply.readString() : null;
+        } catch (android.os.RemoteException | RuntimeException unavailable) {
+            return null;
+        } finally { data.recycle(); reply.recycle(); }
+    }
+
+    private synchronized void setState(int next, String code) {
+        state = next;
+        diagnosticCode = code;
+    }
+
+    public synchronized JSONObject status() throws Exception {
         String[] states = {"starting", "active", "conflict", "unsupported", "failed"};
         String value = state >= 0 && state < states.length ? states[state] : "failed";
         if (state == RuntimeProtocol.STARTING && remote == null && android.os.SystemClock.elapsedRealtime() - startedAt > 10000) value = "unavailable";
-        return new JSONObject().put("state", value)
+        String code = diagnosticCode;
+        if (code == null && "unavailable".equals(value)) code = "FP-BRIDGE-WAIT";
+        return new JSONObject().put("state", value).put("diagnosticCode", code)
                 .put("backend", owner.backend.name()).put("user", owner.userId)
                 .put("connected", remote != null)
                 .put("enrollment", enrollmentAvailable && remote != null).put("automaticInput", inputAvailable()).put("inputLimit", 256);
@@ -296,7 +322,7 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
 
     private void disconnected(IBinder expected) {
         if (expected == null || !expected.equals(remote)) return;
-        IBinder previous = remote; remote = null; systemPid = -1; enrollmentAvailable = false; state = RuntimeProtocol.FAILED;
+        IBinder previous = remote; remote = null; systemPid = -1; enrollmentAvailable = false; setState(RuntimeProtocol.FAILED, "FP-BRIDGE-LOST");
         lease = null; target = null; lastWindow = null;
         Attempt current = attempt; attempt = null;
         boolean notify = current != null && current.finished.compareAndSet(false, true);

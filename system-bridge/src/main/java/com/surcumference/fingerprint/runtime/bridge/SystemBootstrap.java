@@ -40,6 +40,7 @@ public final class SystemBootstrap extends Binder {
     private final Map<Integer, Long> apkVersions = new HashMap<>();
     private final Map<IBinder, SystemWindowAccess.Window> attemptedWindows = java.util.Collections.synchronizedMap(new HashMap<>());
     private volatile int backends, state = RuntimeProtocol.STARTING;
+    private String diagnosticCode;
     private int availabilityChecks;
     private SystemWindowAccess windows;
     private volatile WindowEvents events;
@@ -79,7 +80,7 @@ public final class SystemBootstrap extends Binder {
         HandlerThread thread = new HandlerThread("FingerprintPay-bridge", android.os.Process.THREAD_PRIORITY_BACKGROUND);
         thread.start(); handler = new Handler(thread.getLooper()) {
             @Override public void dispatchMessage(Message message) {
-                try { super.dispatchMessage(message); } catch (Throwable failure) { fail(); }
+                try { super.dispatchMessage(message); } catch (Throwable failure) { fail("FP-DISPATCH", failure); }
             }
         };
     }
@@ -91,7 +92,7 @@ public final class SystemBootstrap extends Binder {
         if (mode != RuntimeProtocol.XPOSED && mode != RuntimeProtocol.ZYGISK || data.dataAvail() != 0) return false;
         backends |= mode;
         if (backends == 3) handler.post(() -> {
-            state = RuntimeProtocol.CONFLICT;
+            setState(RuntimeProtocol.CONFLICT, null);
             if (dimmer != null) dimmer.close();
             if (guard != null) guard.cancel();
             for (Peer peer : new ArrayList<>(peers.values())) { if (biometric != null && peer.worker != null) biometric.cancel(peer.worker); peer.notifyState(); }
@@ -108,20 +109,32 @@ public final class SystemBootstrap extends Binder {
                     .getMethod("get", String.class).invoke(null, "sys.boot_completed"));
             if (service == null || !booted) {
                 if (++availabilityChecks < 180) handler.postDelayed(this::initialize, availabilityChecks < 10 ? 100 : availabilityChecks < 20 ? 500 : 1000);
-                else state = RuntimeProtocol.FAILED;
+                else {
+                    String code = booted ? "FP-WINDOW-TIMEOUT" : "FP-BOOT-TIMEOUT";
+                    setState(RuntimeProtocol.FAILED, code);
+                    android.util.Log.w("FingerprintPay", code);
+                }
                 return;
             }
             windows = new SystemWindowAccess();
             dimmer = new PaymentDimmer(handler);
             guard = new TouchGuard(this::windowRevision, ended -> handler.post(() -> protectionEnded(ended)));
+            String capabilityCode = null;
             try { input = new SystemInputDispatcher(); }
             catch (ReflectiveOperationException | RuntimeException unavailable) {
-                reportUnavailable("input", unavailable);
+                capabilityCode = "FP-INPUT-INIT";
+                reportUnavailable(capabilityCode, unavailable);
                 input = null;
             }
             try { biometric = new SystemBiometric(windows.context()); }
-            catch (ReflectiveOperationException | RuntimeException unavailable) { reportUnavailable("biometric", unavailable); biometric = null; }
-            state = backends == 3 ? RuntimeProtocol.CONFLICT : input != null && biometric != null ? RuntimeProtocol.ACTIVE : RuntimeProtocol.UNSUPPORTED;
+            catch (ReflectiveOperationException | RuntimeException unavailable) {
+                String code = unavailable instanceof SystemBiometric.MissingServiceException ? "FP-BIO-MISSING" : "FP-BIO-INIT";
+                reportUnavailable(code, unavailable);
+                capabilityCode = capabilityCode == null ? code : capabilityCode + ", " + code;
+                biometric = null;
+            }
+            if (backends == 3) setState(RuntimeProtocol.CONFLICT, null);
+            else setState(capabilityCode == null ? RuntimeProtocol.ACTIVE : RuntimeProtocol.UNSUPPORTED, capabilityCode);
             registerLifecycle();
             if ((backends & RuntimeProtocol.ZYGISK) != 0) registerWorkers();
             int user = (Integer) Class.forName("android.app.ActivityManager").getMethod("getCurrentUser").invoke(null);
@@ -129,8 +142,7 @@ public final class SystemBootstrap extends Binder {
             if ((backends & RuntimeProtocol.XPOSED) != 0) ensurePeer(user, RuntimeProtocol.XPOSED);
             refreshObservation();
         } catch (Throwable failure) {
-            reportUnavailable("startup", failure);
-            fail();
+            fail("FP-BRIDGE-INIT", failure);
         }
     }
 
@@ -278,7 +290,7 @@ public final class SystemBootstrap extends Binder {
             }
             if (next != null) ensurePeer(next.uid / 100000, backends);
             for (Peer peer : new ArrayList<>(peers.values())) peer.notifyWindow(next != null && next.uid / 100000 == peer.user ? next : null);
-        } catch (Throwable failure) { fail(); }
+        } catch (Throwable failure) { fail("FP-WINDOW-READ", failure); }
     }
 
     private boolean targetAwaitingFocus(SystemWindowAccess.Window window) throws ReflectiveOperationException {
@@ -297,7 +309,8 @@ public final class SystemBootstrap extends Binder {
         if (windows == null || state == RuntimeProtocol.FAILED) return;
         try {
             Map<Integer, Set<String>> enabled = new HashMap<>();
-            for (Peer peer : peers.values()) if (!peer.closed && peer.pid != -1 && backends == peer.backend && peer.enabled != 0) {
+            for (Peer peer : peers.values()) if (state == RuntimeProtocol.ACTIVE && !peer.closed
+                    && peer.pid != -1 && backends == peer.backend && peer.enabled != 0) {
                 Set<String> packages = enabled.get(peer.user);
                 if (packages == null) { packages = new HashSet<>(); enabled.put(peer.user, packages); }
                 packages.addAll(peer.allowed());
@@ -317,11 +330,25 @@ public final class SystemBootstrap extends Binder {
             }
             if (events == null) events = windows.observe(handler, ignored -> changed());
             changed();
-        } catch (Throwable failure) { reportUnavailable("observation", failure); fail(); }
+        } catch (Throwable failure) { fail("FP-WINDOW-OBSERVE", failure); }
     }
 
-    private void fail() {
-        state = RuntimeProtocol.FAILED; target = null;
+    private synchronized void setState(int next, String code) {
+        state = next;
+        diagnosticCode = code;
+    }
+
+    private synchronized void writeStatus(Parcel reply) {
+        reply.writeNoException();
+        reply.writeInt(state);
+        reply.writeInt(biometric != null ? 1 : 0);
+        reply.writeString(diagnosticCode);
+    }
+
+    private void fail(String code, Throwable failure) {
+        reportUnavailable(code, failure);
+        setState(RuntimeProtocol.FAILED, code);
+        target = null;
         if (dimmer != null) dimmer.close();
         try { if (guard != null) guard.cancel(); } catch (Throwable ignored) { }
         try { if (events != null) events.close(); } catch (Throwable ignored) { }
@@ -487,7 +514,7 @@ public final class SystemBootstrap extends Binder {
                 } else {
                     if (pid != Binder.getCallingPid()) throw new SecurityException("Wrong runtime process");
                     switch (code) {
-                        case RuntimeProtocol.STATUS: complete(data); reply.writeNoException(); reply.writeInt(state); reply.writeInt(biometric != null ? 1 : 0); return true;
+                        case RuntimeProtocol.STATUS: complete(data); writeStatus(reply); return true;
                         case RuntimeProtocol.LEGACY_PROMPT:
                             SystemWindowAccess.Window promptTarget = requireTarget(data.readStrongBinder(), data.readLong()); complete(data);
                             reply.writeNoException(); reply.writeInt(biometric != null && biometric.supportsLegacyPrompt(promptTarget.packageName) ? 1 : 0); return true;
