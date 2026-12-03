@@ -7,15 +7,19 @@ on:
         description: Published release tag to verify
         required: true
         type: string
+      refresh_cache:
+        description: Refresh the latest-release CDN URL
+        type: boolean
+        default: false
   release:
-    types: [published]
+    types: [published, edited]
 
 permissions:
   contents: read
 
 jobs:
   verify:
-    if: ${{ github.event_name != 'release' || !github.event.release.prerelease }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.action == 'published' && !github.event.release.prerelease) }}
     runs-on: ubuntu-latest
     steps:
       - name: Verify published release assets
@@ -44,3 +48,74 @@ jobs:
           assert sum(n.endswith('.zip') for n in artifacts) == 1, 'Expected one module ZIP'
           PYVERIFY
           sha256sum --check SHA256SUMS
+
+  refresh-cdn:
+    if: ${{ github.repository == 'eritpchy/FingerprintPay' && ((github.event_name == 'release' && !github.event.release.draft) || (github.event_name == 'workflow_dispatch' && inputs.refresh_cache)) }}
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    concurrency:
+      group: fingerprintpay-latest-release-cdn
+    steps:
+      - name: Refresh latest-release CDN URL
+        env:
+          DOGECLOUD_ACCESS_KEY: ${{ secrets.DOGECLOUD_ACCESS_KEY }}
+          DOGECLOUD_SECRET_KEY: ${{ secrets.DOGECLOUD_SECRET_KEY }}
+        run: |
+          python3 -u - <<'PYPURGE'
+          import hmac
+          import json
+          import os
+          import time
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+
+          url = "https://accelerate.xdow.net/api/repos/eritpchy/FingerprintPay/releases/latest"
+          access_key = os.environ.get("DOGECLOUD_ACCESS_KEY")
+          secret_key = os.environ.get("DOGECLOUD_SECRET_KEY")
+          if not access_key or not secret_key:
+              raise SystemExit("Configure DOGECLOUD_ACCESS_KEY and DOGECLOUD_SECRET_KEY in GitHub Actions secrets.")
+
+
+          def dogecloud(path, form=None):
+              body = urlencode(form).encode() if form is not None else b""
+              signature = hmac.new(secret_key.encode(), path.encode() + b"\n" + body, "sha1").hexdigest()
+              request = Request("https://api.dogecloud.com" + path, data=body if form is not None else None, headers={
+                  "Authorization": f"TOKEN {access_key}:{signature}",
+                  "Content-Type": "application/x-www-form-urlencoded",
+              })
+              with urlopen(request, timeout=15) as response:
+                  result = json.load(response)
+              if result.get("code") != 200:
+                  code = result.get("code")
+                  raise SystemExit(f"DogeCloud rejected {path.split('?')[0]} (code {code if isinstance(code, int) else 'unknown'}).")
+              return result["data"]
+
+
+          task_id = dogecloud("/cdn/refresh/add.json", {"rtype": "url", "urls": json.dumps([url])}).get("task_id")
+          if not isinstance(task_id, str) or not task_id:
+              raise SystemExit("DogeCloud accepted the request without returning a task ID.")
+          print(f"Submitted refresh for {url}")
+
+          query = "/cdn/refresh/query.json?" + urlencode({"id": task_id})
+          deadline = time.monotonic() + 360
+          while time.monotonic() < deadline:
+              try:
+                  tasks = dogecloud(query)["tasks"]
+              except HTTPError as error:
+                  if error.code < 500:
+                      raise
+              except (URLError, TimeoutError):
+                  pass
+              else:
+                  matching = [task["status"] for task in tasks if task.get("url") == url and task.get("rtype") == "url"]
+                  if any(status in ("fail", "invalid") for status in matching):
+                      raise SystemExit(f"DogeCloud could not refresh {url}.")
+                  if matching and all(status == "done" for status in matching):
+                      print(f"Refresh finished for {url}")
+                      break
+              time.sleep(10)
+          else:
+              raise SystemExit("Timed out waiting for DogeCloud to finish the refresh.")
+          PYPURGE
