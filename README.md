@@ -53,7 +53,7 @@
 2. Magisk 没有 WebUI 入口怎么办？\
    可安装 [WebUI-X-Portable](https://github.com/MMRLApp/WebUI-X-Portable) 或[KsuWebUI](https://github.com/KOWX712/KsuWebUIStandalone/releases)（Android 8.0+），授予 Root 权限后选择“Zygisk - 指纹支付”进行配置。
 3. Android 8.1 从 7.1.1 升级到 8.0.0 预览版后，WebUI 显示“指纹支付服务连接中断”怎么办？\
-   早期 8.0.0 预览包依赖新版 Android 生物认证服务。8.0.1 在 Android 6-11 使用旧版系统指纹服务，即使设置选择了“系统生物识别”，也可通过内置弹窗验证指纹。使用早期预览包的用户可从 [7.1.1 发布页](https://github.com/eritpchy/FingerprintPay/releases/tag/7.1.1-ci) 下载 Zygisk 模块 ZIP，覆盖安装并重启。
+   早期 8.0.0 预览包依赖新版 Android 生物认证服务。Android 6-11 可升级至 8.0.1，使用旧版系统指纹服务和内置弹窗验证指纹。需要恢复稳定版时，可从 [7.1.1 发布页](https://github.com/eritpchy/FingerprintPay/releases/tag/7.1.1-ci) 下载 Zygisk 模块 ZIP，覆盖安装并重启。
 4. Android 17 上使用 Magisk 内置 Zygisk 需要哪个版本？\
    请使用 [Magisk 31.0](https://github.com/topjohnwu/Magisk/releases/tag/v31.0) 或更新版本。
 
