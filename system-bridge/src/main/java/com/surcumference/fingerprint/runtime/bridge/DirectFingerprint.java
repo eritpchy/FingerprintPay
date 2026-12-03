@@ -12,6 +12,8 @@ final class DirectFingerprint implements AutoCloseable {
     private final Object service;
     private final Method legacyAuthenticate;
     private final Class<?> receiver;
+    private final Object legacyService;
+    private final String[] legacyClients;
     private final IBinder token = new Binder();
     private long requestId = -1;
     private volatile boolean started;
@@ -23,17 +25,57 @@ final class DirectFingerprint implements AutoCloseable {
         service = Class.forName("android.hardware.fingerprint.IFingerprintService$Stub")
                 .getMethod("asInterface", IBinder.class).invoke(null, binder);
         receiver = Class.forName("android.hardware.fingerprint.IFingerprintServiceReceiver");
-        if (Build.VERSION.SDK_INT < 28) {
-            receiver.getMethod("onAuthenticationSucceeded", long.class, Class.forName("android.hardware.fingerprint.Fingerprint"), int.class);
+        if (RuntimeProtocol.supportsSystemFingerprintPrompt()) {
+            legacyAuthenticate = null;
+            legacyService = null;
+            legacyClients = new String[0];
+            return;
+        }
+        int sdk = Build.VERSION.SDK_INT;
+        Class<?> fingerprint = Class.forName("android.hardware.fingerprint.Fingerprint");
+        if (sdk <= 24) {
+            receiver.getMethod("onAuthenticationSucceeded", long.class, fingerprint);
+            fingerprint.getMethod("getGroupId");
+        } else if (sdk == 30) {
+            receiver.getMethod("onAuthenticationSucceeded", long.class, fingerprint, int.class, boolean.class);
+        } else {
+            receiver.getMethod("onAuthenticationSucceeded", long.class, fingerprint, int.class);
+        }
+        if (sdk == 28) {
+            legacyAuthenticate = service.getClass().getMethod("authenticate", IBinder.class, long.class,
+                    int.class, receiver, int.class, String.class, android.os.Bundle.class,
+                    Class.forName("android.hardware.biometrics.IBiometricPromptReceiver"));
+        } else {
             legacyAuthenticate = service.getClass().getMethod("authenticate", IBinder.class, long.class,
                     int.class, receiver, int.class, String.class);
-            legacyAuthenticate.setAccessible(true);
-            service.getClass().getMethod("cancelAuthentication", IBinder.class, String.class);
-            service.getClass().getMethod("isClientActive");
-            if (!Boolean.TRUE.equals(Reflection.call(service, "isHardwareDetected",
-                    new Class<?>[]{long.class, String.class}, 0L, "android")))
-                throw new IllegalStateException("Fingerprint hardware unavailable");
-        } else legacyAuthenticate = null;
+        }
+        legacyAuthenticate.setAccessible(true);
+        service.getClass().getMethod("cancelAuthentication", IBinder.class, String.class);
+        legacyService = sdk < 26 ? Reflection.field(service, "this$0") : null;
+        legacyClients = sdk == 23 ? new String[]{"mAuthClient", "mEnrollClient", "mRemoveClient"}
+                : sdk < 26 ? new String[]{"mCurrentClient", "mPendingClient"} : new String[0];
+        if (legacyService != null) {
+            for (String client : legacyClients) Reflection.field(legacyService, client);
+        } else service.getClass().getMethod("isClientActive");
+        Object hasHardware = sdk == 30
+                ? Reflection.call(service, "isHardwareDetected", new Class<?>[]{String.class}, "android")
+                : Reflection.call(service, "isHardwareDetected", new Class<?>[]{long.class, String.class}, 0L, "android");
+        if (!Boolean.TRUE.equals(hasHardware)) throw new IllegalStateException("Fingerprint hardware unavailable");
+    }
+
+    private boolean legacyClientActive() throws ReflectiveOperationException {
+        if (legacyService == null) return Boolean.TRUE.equals(Reflection.call(service, "isClientActive"));
+        for (String client : legacyClients) if (Reflection.field(legacyService, client) != null) return true;
+        return false;
+    }
+
+    private boolean authenticatedUser(Object[] args, int user) throws ReflectiveOperationException {
+        if (legacyAuthenticate != null && Build.VERSION.SDK_INT <= 24)
+            return args.length == 2 && args[1] != null && Integer.valueOf(user).equals(Reflection.call(args[1], "getGroupId"));
+        if (legacyAuthenticate != null && Build.VERSION.SDK_INT < 30)
+            return args.length == 3 && Integer.valueOf(user).equals(args[2]);
+        return args.length >= 3 && Boolean.TRUE.equals(args[args.length - 1])
+                && Integer.valueOf(user).equals(args[args.length - 2]);
     }
 
     void authenticate(long operation, int user, int sensor, String packageName, Result result) throws Exception {
@@ -47,14 +89,12 @@ final class DirectFingerprint implements AutoCloseable {
                 case "equals": return proxy == args[0];
                 case "toString": return "FingerprintPayDirectReceiver";
                 case "onAuthenticationSucceeded":
-                    if (legacyAuthenticate != null) {
-                        result.completed(args.length == 3 && args[2] instanceof Integer && (Integer) args[2] == user, 1);
-                    } else {
-                        boolean strong = args[args.length - 1] instanceof Boolean && (Boolean) args[args.length - 1];
-                        result.completed(strong && ((Number) args[args.length - 2]).intValue() == user, 1);
-                    }
+                    boolean matched;
+                    try { matched = authenticatedUser(args, user); }
+                    catch (ReflectiveOperationException unavailable) { matched = false; }
+                    result.completed(matched, 1);
                     break;
-                case "onError": result.completed(false, ((Number) args[args.length - 2]).intValue()); break;
+                case "onError": result.completed(false, ((Number) args[legacyAuthenticate == null ? args.length - 2 : 1]).intValue()); break;
                 case "onAuthenticationFailed": result.rejected(); break;
                 case "onAcquired": case "onUdfpsPointerDown": case "onUdfpsPointerUp": case "onUdfpsOverlayShown": break;
                 default: result.completed(false, 1);
@@ -65,9 +105,10 @@ final class DirectFingerprint implements AutoCloseable {
         Object id;
         // The service receives the existing keystore operation without moving crypto into system_server.
         if (legacyAuthenticate != null) {
-            if (Boolean.TRUE.equals(Reflection.call(service, "isClientActive")))
-                throw new IllegalStateException("Fingerprint service busy");
-            id = legacyAuthenticate.invoke(service, token, operation, user, callback, 0, opPackageName);
+            if (legacyClientActive()) throw new IllegalStateException("Fingerprint service busy");
+            id = Build.VERSION.SDK_INT == 28
+                    ? legacyAuthenticate.invoke(service, token, operation, user, callback, 0, opPackageName, null, null)
+                    : legacyAuthenticate.invoke(service, token, operation, user, callback, 0, opPackageName);
         } else if (Build.VERSION.SDK_INT >= 34) {
             Class<?> builder = Class.forName("android.hardware.fingerprint.FingerprintAuthenticateOptions$Builder");
             Object options = builder.getConstructor().newInstance();

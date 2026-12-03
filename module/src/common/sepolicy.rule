@@ -9,5 +9,5 @@ allow servicemanager fingerprintpay_config process getattr
 allow servicemanager fingerprintpay_config file { open read getattr }
 allow system_server fingerprintpay_config binder { call transfer }
 allow system_server fingerprintpay_config fd use
-allow keystore fingerprintpay_config binder transfer
+allow keystore fingerprintpay_config binder { call transfer }
 allow system_server fingerprintpay_config fifo_file { write getattr }

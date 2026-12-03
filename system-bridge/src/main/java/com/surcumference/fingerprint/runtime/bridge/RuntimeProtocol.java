@@ -1,6 +1,10 @@
 package com.surcumference.fingerprint.runtime.bridge;
 
 public final class RuntimeProtocol {
+    public static boolean supportsSystemFingerprintPrompt() {
+        return android.os.Build.VERSION.SDK_INT >= 31;
+    }
+
     public static final String BRIDGE = "com.surcumference.fingerprint.runtime.bridge.v1";
     public static final String WORKER = "com.surcumference.fingerprint.runtime.worker.v1";
     public static final int VERSION = 13, ZYGISK = 1, XPOSED = 2;

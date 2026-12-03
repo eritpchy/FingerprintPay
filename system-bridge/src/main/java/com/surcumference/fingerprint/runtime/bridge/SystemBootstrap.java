@@ -129,7 +129,7 @@ public final class SystemBootstrap extends Binder {
             try { biometric = new SystemBiometric(windows.context()); }
             catch (ReflectiveOperationException | RuntimeException unavailable) {
                 if (unavailable instanceof SystemBiometric.MissingServiceException
-                        && android.os.Build.VERSION.SDK_INT < 28
+                        && !RuntimeProtocol.supportsSystemFingerprintPrompt()
                         && windows.context().getPackageManager().hasSystemFeature("android.hardware.fingerprint")
                         && ++fingerprintChecks < 30) {
                     handler.postDelayed(this::initialize, 500);
@@ -157,7 +157,11 @@ public final class SystemBootstrap extends Binder {
         while (failure instanceof java.lang.reflect.InvocationTargetException && failure.getCause() != null)
             failure = failure.getCause();
         StackTraceElement[] stack = failure.getStackTrace();
+        String member = failure.getMessage();
+        boolean missingMember = (failure instanceof NoSuchFieldException || failure instanceof NoSuchMethodException)
+                && member != null && member.matches("[a-zA-Z0-9_.$]{1,192}");
         android.util.Log.w("FingerprintPay", stage + " unavailable: " + failure.getClass().getSimpleName()
+                + (missingMember ? " " + member : "")
                 + (stack.length == 0 ? "" : " at " + stack[0]));
     }
 

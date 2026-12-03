@@ -60,11 +60,14 @@ public final class SystemBiometric {
         this.context = context;
         com.surcumference.fingerprint.sensor.SensorLocation.underDisplay(context);
         Method getService = Class.forName("android.os.ServiceManager").getMethod("getService", String.class);
-        fingerprintOnly = android.os.Build.VERSION.SDK_INT < 28;
+        fingerprintOnly = !RuntimeProtocol.supportsSystemFingerprintPrompt();
         if (fingerprintOnly) {
             Object fingerprint = getService.invoke(null, "fingerprint");
             if (fingerprint == null) throw new MissingServiceException();
-            if (!fingerprint.getClass().getName().startsWith("com.android.server.fingerprint.FingerprintService$"))
+            String localService = android.os.Build.VERSION.SDK_INT >= 29
+                    ? "com.android.server.biometrics.fingerprint.FingerprintService$"
+                    : "com.android.server.fingerprint.FingerprintService$";
+            if (!fingerprint.getClass().getName().startsWith(localService))
                 throw new IllegalStateException("Local fingerprint service unavailable");
             service = Reflection.field(fingerprint, "this$0");
             handler = (Handler) Reflection.field(service, "mHandler");
@@ -95,21 +98,24 @@ public final class SystemBiometric {
         promptType = Class.forName("android.hardware.biometrics.PromptInfo");
         receiverType = Class.forName("android.hardware.biometrics.IBiometricServiceReceiver");
         preAuthType = Class.forName("com.android.server.biometrics.PreAuthInfo", true, service.getClass().getClassLoader());
+        String[] supported = {"android.app.trust.ITrustManager", "android.app.admin.DevicePolicyManager",
+                "com.android.server.biometrics.BiometricService$SettingObserver", "java.util.List", "int",
+                "android.hardware.biometrics.PromptInfo", "java.lang.String", "boolean", "android.content.Context",
+                "com.android.server.biometrics.BiometricCameraManager", "android.os.UserManager",
+                "com.android.server.companion.virtual.VirtualDeviceManagerInternal"};
         Method found = null;
+        factory:
         for (Method method : preAuthType.getDeclaredMethods()) {
-            if (!method.getName().equals("create")) continue;
-            String[] supported = {"android.app.trust.ITrustManager", "android.app.admin.DevicePolicyManager",
-                    "com.android.server.biometrics.BiometricService$SettingObserver", "java.util.List", "int",
-                    "android.hardware.biometrics.PromptInfo", "java.lang.String", "boolean", "android.content.Context",
-                    "com.android.server.biometrics.BiometricCameraManager", "android.os.UserManager"};
+            if (!method.getName().equals("create") || method.getReturnType() != preAuthType
+                    || !java.lang.reflect.Modifier.isStatic(method.getModifiers())) continue;
             Class<?>[] parameters = method.getParameterTypes();
-            if (parameters.length < 8 || parameters.length > supported.length || found != null)
-                throw new NoSuchMethodException("Unsupported biometric pre-authentication interface");
+            if (parameters.length < 8 || parameters.length > supported.length) continue;
             for (int i = 0; i < parameters.length; i++) if (!parameters[i].getName().equals(supported[i]))
-                throw new NoSuchMethodException("Unsupported biometric pre-authentication parameter");
-            method.setAccessible(true); found = method;
+                continue factory;
+            if (found == null || parameters.length > found.getParameterCount()) found = method;
         }
         if (found == null) throw new NoSuchMethodException("Biometric pre-authentication unavailable");
+        found.setAccessible(true);
         preAuthenticate = found;
         boolean hasUser;
         try { preAuthType.getDeclaredField("userId"); hasUser = true; }
@@ -224,6 +230,7 @@ public final class SystemBiometric {
             if (arguments.length > 8) arguments[8] = context;
             if (arguments.length > 9) arguments[9] = Reflection.field(service, "mBiometricCameraManager");
             if (arguments.length > 10) arguments[10] = context.getSystemService(Context.USER_SERVICE);
+            if (arguments.length > 11) arguments[11] = Reflection.field(service, "mVirtualDeviceManagerInternal");
             Object preAuth = preAuthenticate.invoke(null, arguments);
             Pair<?, ?> status = (Pair<?, ?>) Reflection.call(preAuth, "getPreAuthenticateStatus");
             if (!Integer.valueOf(0).equals(status.second) || !Integer.valueOf(2).equals(status.first))

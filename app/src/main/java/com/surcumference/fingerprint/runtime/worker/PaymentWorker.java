@@ -274,7 +274,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
                 keyboard.set(area.left, area.top, area.right, area.bottom);
             } else for (PaymentSnapshot.Key key : episode.snapshot.keys.values()) keyboard.union(key.left, key.top, key.right, key.bottom);
             boolean underDisplay = !options.optBoolean("fingerprint_icon");
-            boolean platformPromptAvailable = android.os.Build.VERSION.SDK_INT >= 28;
+            boolean platformPromptAvailable = com.surcumference.fingerprint.runtime.bridge.RuntimeProtocol.supportsSystemFingerprintPrompt();
             boolean biometricApi = options.optBoolean("biometric_api");
             boolean platformPromptRequired = platformPromptAvailable && !biometricApi
                     && com.surcumference.fingerprint.sensor.SensorLocation.requiresPlatformPrompt(context, underDisplay)

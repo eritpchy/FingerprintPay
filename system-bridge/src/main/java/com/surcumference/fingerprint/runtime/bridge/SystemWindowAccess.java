@@ -30,6 +30,11 @@ public final class SystemWindowAccess {
         return packages != null && packages.contains(pkg);
     }
 
+    private static int ownerUid(Object state) throws ReflectiveOperationException {
+        try { return (Integer) Reflection.call(state, "getOwningUid"); }
+        catch (NoSuchMethodException legacy) { return (Integer) Reflection.field(state, "mOwnerUid"); }
+    }
+
     public static final class Window {
         public final String packageName;
         public final String activity;
@@ -83,7 +88,7 @@ public final class SystemWindowAccess {
             catch (NoSuchMethodException legacy) { visible = Boolean.TRUE.equals(Reflection.call(state, "isVisibleLw")); }
             if (!visible) return null;
             if (((Number) Reflection.field(state, "mGlobalScale")).floatValue() != 1f) return null;
-            int uid = ((Number) Reflection.field(state, "mOwnerUid")).intValue();
+            int uid = ownerUid(state);
             if (!enabled(uid, attrs.packageName)) return null;
             Object task;
             try { task = Reflection.call(state, "getTask"); }
@@ -113,8 +118,13 @@ public final class SystemWindowAccess {
             catch (NoSuchMethodException legacy) {
                 try { fullScreen = Boolean.TRUE.equals(Reflection.field(task, "mFullscreen")); }
                 catch (NoSuchFieldException unavailable) {
-                    fullScreen = android.os.Build.VERSION.SDK_INT < 28
-                            && Boolean.TRUE.equals(Reflection.call(state, "inFullscreenContainer"));
+                    if (android.os.Build.VERSION.SDK_INT == 23) {
+                        Object stack = Reflection.field(task, "mStack");
+                        fullScreen = stack != null && Boolean.TRUE.equals(Reflection.call(stack, "isFullscreen"));
+                    } else {
+                        fullScreen = android.os.Build.VERSION.SDK_INT < 28
+                                && Boolean.TRUE.equals(Reflection.call(state, "inFullscreenContainer"));
+                    }
                 }
             }
             result = new Window(attrs.packageName, activity, uid, displayId, taskId, client, frame,
@@ -142,7 +152,7 @@ public final class SystemWindowAccess {
             if (state == null) return false;
             WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(state, "mAttrs");
             if (!"com.android.systemui".equals(attrs.packageName) || !"BiometricPrompt".contentEquals(attrs.getTitle())) return false;
-            uid = ((Number) Reflection.field(state, "mOwnerUid")).intValue();
+            uid = ownerUid(state);
         }
         String[] owners = context.getPackageManager().getPackagesForUid(uid);
         return owners != null && java.util.Arrays.asList(owners).contains("com.android.systemui");
@@ -154,7 +164,7 @@ public final class SystemWindowAccess {
             for (Object state : map.values()) {
                 WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(state, "mAttrs");
                 if (!"com.android.systemui".equals(attrs.packageName) || !"BiometricPrompt".contentEquals(attrs.getTitle())) continue;
-                int uid = ((Number) Reflection.field(state, "mOwnerUid")).intValue();
+                int uid = ownerUid(state);
                 if (uid % 100000 != systemUiAppId || ((Number) Reflection.call(state, "getDisplayId")).intValue() != display) continue;
                 boolean visible;
                 try { visible = Boolean.TRUE.equals(Reflection.call(state, "isVisible")); }
@@ -175,7 +185,7 @@ public final class SystemWindowAccess {
                 if (!"com.android.systemui".equals(attrs.packageName)
                         || !("OnScreenFingerprintIcon".equals(title) || "OnScreenFingerprintPressedIcon".equals(title)
                         || "UdfpsControllerOverlay".equals(title) || "UdfpsView".equals(title))
-                        || ((Number) Reflection.field(state, "mOwnerUid")).intValue() % 100000 != systemUiAppId
+                        || ownerUid(state) % 100000 != systemUiAppId
                         || ((Number) Reflection.call(state, "getDisplayId")).intValue() != display) continue;
                 boolean visible;
                 try { visible = Boolean.TRUE.equals(Reflection.call(state, "isVisible")); }
@@ -203,7 +213,7 @@ public final class SystemWindowAccess {
                 if (!"com.android.systemui".equals(attrs.packageName)
                         || !("UdfpsControllerOverlay".equals(title) || "UdfpsView".equals(title))
                         || (attrs.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
-                        || ((Number) Reflection.field(state, "mOwnerUid")).intValue() % 100000 != systemUiAppId
+                        || ownerUid(state) % 100000 != systemUiAppId
                         || ((Number) Reflection.call(state, "getDisplayId")).intValue() != display
                         || !Boolean.TRUE.equals(Reflection.call(state, "isVisible"))) continue;
                 android.graphics.Region region = new android.graphics.Region();
@@ -235,6 +245,10 @@ public final class SystemWindowAccess {
 
     private Object focusedStateLocked() throws ReflectiveOperationException {
         if (android.os.Build.VERSION.SDK_INT < 28) return Reflection.field(service, "mCurrentFocus");
+        if (android.os.Build.VERSION.SDK_INT == 28) {
+            Object focus = Reflection.field(service, "mCurrentFocus");
+            return focus != null && Integer.valueOf(0).equals(Reflection.call(focus, "getDisplayId")) ? focus : null;
+        }
         Object display = focusedDisplayLocked();
         return display == null ? null : Reflection.field(display, "mCurrentFocus");
     }
@@ -246,7 +260,7 @@ public final class SystemWindowAccess {
             Object focus = focusedStateLocked();
             IBinder focused = focus == null ? null : ((IInterface) Reflection.field(focus, "mClient")).asBinder();
             WindowManager.LayoutParams focusAttrs = focus == null ? null : (WindowManager.LayoutParams) Reflection.field(focus, "mAttrs");
-            if (focusAttrs == null || !enabled(((Number) Reflection.field(focus, "mOwnerUid")).intValue(), focusAttrs.packageName))
+            if (focusAttrs == null || !enabled(ownerUid(focus), focusAttrs.packageName))
                 return Arrays.asList(id, focused);
             java.util.Map<?, ?> all = (java.util.Map<?, ?>) Reflection.field(service, "mWindowMap");
             if (all.size() > 2048) throw new IllegalStateException("Window metadata exceeds limit");

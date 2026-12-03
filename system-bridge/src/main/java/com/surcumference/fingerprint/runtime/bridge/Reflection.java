@@ -41,7 +41,7 @@ final class Reflection {
     }
     private static Field field(Class<?> owner, String name) throws ReflectiveOperationException {
         Field field = (Field) member(owner, name, null);
-        if (field == null) throw new NoSuchFieldException(name);
+        if (field == null) throw new NoSuchFieldException(owner.getName() + "." + name);
         return field;
     }
     static void set(Object target, String name, Object value) throws ReflectiveOperationException {
@@ -53,7 +53,7 @@ final class Reflection {
     static Object call(Object target, String name, Class<?>[] arguments, Object... values)
             throws ReflectiveOperationException {
         Method method = (Method) member(target.getClass(), name, arguments);
-        if (method == null) throw new NoSuchMethodException(name);
+        if (method == null) throw new NoSuchMethodException(target.getClass().getName() + "." + name);
         return method.invoke(target, values);
     }
     static Object call(Object target, String name) throws ReflectiveOperationException {
