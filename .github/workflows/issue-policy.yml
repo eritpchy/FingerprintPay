@@ -1,0 +1,106 @@
+name: Check issue reports
+run-name: "Check issue #${{ github.event.issue.number || inputs.issue_number }}"
+
+on:
+  issues:
+    types: [opened, edited]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Open issue number to check
+        required: true
+        type: number
+
+permissions:
+  issues: write
+
+concurrency:
+  group: issue-policy-${{ github.event.issue.number || inputs.issue_number }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const botMarker = '<!-- fingerprintpay:issue-policy -->';
+            const botLogin = 'github-actions[bot]';
+            const manual = context.eventName === 'workflow_dispatch';
+            const issueNumber = manual ? Number(context.payload.inputs?.issue_number) : context.issue.number;
+            if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) throw new Error('A valid issue number is required');
+            const params = { ...context.repo, issue_number: issueNumber };
+            const issues = github.rest.issues;
+            const { data: issue } = await issues.get(params);
+            if (issue.pull_request || issue.locked || issue.labels.some(label => label.name === 'issue-policy-exempt')) {
+              core.info(`Issue #${issueNumber} skipped by policy.`);
+              return;
+            }
+            if (manual && issue.state !== 'open') {
+              core.info(`Issue #${issueNumber} is already closed.`);
+              return;
+            }
+            if (issue.state === 'open' && !manual && context.payload.action !== 'opened') return;
+            if (issue.state === 'closed' && issue.state_reason !== 'not_planned') return;
+
+            const body = issue.body ?? '';
+            const templateHeadings = [
+              '问题描述 Describe the Bug', '复现步骤 Steps to Reproduce', '环境信息 Environment',
+              '日志或截图（可选） Logs or Screenshots (Optional)',
+              'bug描述 Describe the Bug', '重现步骤 To Reproduce', '环境信息 Environment Information',
+              '其他补充信息 Additional Supplementary Information',
+            ];
+            const environmentField = /^(?:设备和系统|指纹支付版本|插件类型和框架版本|应用和版本|设备名称|系统版本|插件版本|插件类型|应用名称|应用版本)\s*[:：]/;
+            const placeholder = /^(?:todo|tbd|n\/?a|none|unknown|填写|请填写|待补充|无|暂无|未知|不适用|请清晰简洁的描述这个bug|请提供视频或文字描述您出现问题时候的操作路径|如果你还有其他需要补充的内容，请写在这里)[.。:：]?$/i;
+            const hasReport = body.replace(/<!--[^]*?(?:-->|$)/g, '').split(/\r?\n/).some(line => {
+              const value = line.trim().replace(/^(?:>\s*|#{1,6}\s+|[-+*]\s+|\d+[.)](?:\s+|$))+/, '')
+                .replace(/[*_]/g, '').trim();
+              if (/^(?:`{3,}|~{3,})/.test(value) || templateHeadings.includes(value) || environmentField.test(value)) return false;
+              const content = value.replace(/[`\[\]()<>]/g, '').trim();
+              return /[\p{L}\p{N}]/u.test(content) && !placeholder.test(content);
+            });
+            if (issue.state === 'open' && hasReport) {
+              core.info(`Issue #${issueNumber} kept open: report content is present.`);
+              return;
+            }
+            if (issue.state === 'closed' && !hasReport) return;
+
+            const timeline = await github.paginate(issues.listEventsForTimeline, { ...params, per_page: 100 });
+            const isTransition = item => ['closed', 'reopened'].includes(item.event);
+            const lastTransition = timeline.findLastIndex(isTransition);
+            const isNotice = item => item.event === 'commented' && item.user?.login === botLogin && item.body?.startsWith(botMarker);
+
+            if (issue.state === 'closed') {
+              const closure = timeline[lastTransition];
+              if (closure?.event !== 'closed' || closure.actor?.login !== botLogin) return;
+              const beforeClosure = timeline.slice(0, lastTransition);
+              if (!beforeClosure.slice(beforeClosure.findLastIndex(isTransition) + 1).some(isNotice)) return;
+              const { data: current } = await issues.get(params);
+              if (current.state === 'closed' && !current.locked && current.closed_at === issue.closed_at &&
+                  (current.body ?? '') === body) {
+                await issues.update({ ...params, state: 'open' });
+                core.info(`Issue #${issueNumber} reopened after the report was updated.`);
+              }
+              return;
+            }
+
+            const notice = [
+              botMarker,
+              '请在正文简单描述遇到的问题，也可以附上能说明问题的截图或日志。补充后会自动重新打开。',
+              '',
+              'Add a short description, screenshot, or log to the issue body and it will reopen automatically.',
+            ].join('\n');
+            const previousNotice = timeline.slice(lastTransition + 1).findLast(isNotice);
+            if (!previousNotice) await issues.createComment({ ...params, body: notice });
+            else if (previousNotice.body !== notice) {
+              await issues.updateComment({ ...context.repo, comment_id: previousNotice.id, body: notice });
+            }
+
+            const { data: current } = await issues.get(params);
+            if (current.state === 'open' && !current.locked && (current.body ?? '') === body &&
+                !current.labels.some(label => label.name === 'issue-policy-exempt')) {
+              await issues.update({ ...params, state: 'closed', state_reason: 'not_planned' });
+              core.info(`Issue #${issueNumber} closed: no report content was provided.`);
+            } else {
+              core.info(`Issue #${issueNumber} changed during review; no closure was made.`);
+            }

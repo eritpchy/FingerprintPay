@@ -1,27 +1,20 @@
 ---
-name: "\U0001F41B问题反馈 Bug report"
-about: 报告一个可复现的BUG帮助我们修复。 Report a bug to help us reproduce and fix it. If this doesn't
-  look right
+name: "🐛 问题反馈 Bug report"
+about: 报告一个问题。 Report a bug.
 title: ''
 labels: ''
 assignees: ''
-
 ---
 
-**bug描述 Describe the Bug**
-请清晰简洁的描述这个bug
+**问题描述 Describe the Bug**
 
-**重现步骤 To Reproduce**
-请提供视频或文字描述您出现问题时候的操作路径:
+**复现步骤 Steps to Reproduce**
 
+**环境信息 Environment**
 
-**环境信息 Environment Information**
- - 设备名称: [Oneplus 12]
- - 系统版本: [ColorOS 14]
- - 插件版本: [5.2.0]
- - 插件类型: [zygisk/xposed]
- - 应用名称: [QQ]
- - 应用版本: [9.0.56(6372)]
+- 设备和系统:
+- 指纹支付版本:
+- 插件类型和框架版本:
+- 应用和版本:
 
-**其他补充信息 Additional Supplementary Information**
-如果你还有其他需要补充的内容，请写在这里。
+**日志或截图（可选） Logs or Screenshots (Optional)**

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 日志收集指引 Log Collection Guide
+    url: https://github.com/eritpchy/FingerprintPay/blob/main/.github/issue-guides/collect-logs.md
+    about: 查看 Magisk、KernelSU、APatch、LSPosed、Vector 和 ADB 的日志导出方法。 See how to collect logs.
