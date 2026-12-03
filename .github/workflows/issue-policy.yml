@@ -45,12 +45,12 @@ jobs:
 
             const body = issue.body ?? '';
             const visibleBody = body.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
-            const sections = { report: [], environment: [], framework: [] };
+            const sections = { report: [], environment: [], framework: [], logs: [] };
             const headings = {
               report: /^(?:问题描述|bug描述|复现步骤|重现步骤|其他补充信息|description\b|bug description\b|describe the bug\b|steps to reproduce\b|additional information\b)/i,
               environment: /^(?:环境信息|environment\b)/i,
               framework: /^(?:插件类型|加载方式|框架|plugin type\b|framework\b)/i,
-              logs: /^(?:日志|相关日志|附加日志|logs?\b|relevant log\b)/i,
+              logs: /^(?:系统日志|日志|相关日志|附加日志|system logs?\b|logs?\b|relevant log\b)/i,
             };
             let section = 'report';
             let fence;
@@ -62,20 +62,23 @@ jobs:
                 continue;
               }
               const heading = !fence && line.trim().match(/^(?:#{1,6}\s+(.+?)\s*#*|\*\*(.+?)\*\*)\s*$/);
-              if (!heading) sections[section]?.push(line);
+              if (!heading) sections[section].push(line);
               else {
                 const name = heading[1] ?? heading[2];
                 const namedSection = Object.keys(headings).find(key => headings[key].test(name));
                 if (namedSection) section = namedSection;
                 else if (heading[1]) section = 'report';
-                else sections[section]?.push(line);
+                else sections[section].push(line);
               }
             }
 
             const environmentField = /^(?:设备和系统|指纹支付版本|插件类型和框架版本|应用和版本|设备名称|设备|机型|系统版本|系统|插件版本|插件类型|应用名称|应用版本|device|os|version|app version|framework)\s*[:：]/i;
-            const placeholder = /^(?:todo|tbd|n\/?a|none|unknown|_?no response_?|填写|请填写|待补充|无|暂无|未知|不确定|不适用|无日志|没有日志|暂未提供|请清晰简洁的描述这个bug|请提供视频或文字描述您出现问题时候的操作路径|如果你还有其他需要补充的内容，请写在这里)[.。:：]?$/i;
+            const placeholder = /^(?:todo|tbd|n\/?a|none|unknown|_?no response_?|填写|请填写|待补充|无|暂无|未知|不确定|不适用|无日志|没有日志|暂未提供|见附件|附件见上|见截图|见上文|同上|see attachments?|see above|请清晰简洁的描述这个bug|请提供视频或文字描述您出现问题时候的操作路径|如果你还有其他需要补充的内容，请写在这里)[.。:：]?$/i;
             const frameworkHint = /\b(?:zygisk|xposed|magisk|kernelsu|apatch|lsposed|vector)\b/i;
             const screenshot = /!\[[^\]]*\]\([^)]+\)|<img\b|https:\/\/github\.com\/user-attachments\/assets\//i;
+            const attachment = /https:\/\/(?:github\.com\/(?:user-attachments\/(?:assets|files)\/|[\w.-]+\/[\w.-]+\/files\/)|(?:user-images|private-user-images)\.githubusercontent\.com\/)[^\s<>"')]+/i;
+            const logEvidence = /https?:\/\/[^\s)>"']+\.(?:log|txt|zip|gz|tgz)(?=[?#\s)>"']|$)|\b(?:FATAL EXCEPTION|Caused by:|AndroidRuntime\s*:|logcat\s*:)|^\s*\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}/im;
+            const unavailableLogs = /(?:无法|不能|没法|没能|未能)[^\n。；]{0,16}(?:复现|收集|获取|导出|上传|提供|连接|日志|adb)|(?:没看到|找不到|无法找到|未找到|不知道怎么)[^\n。；]{0,16}日志|(?:没有|没带|没有可用的)电脑|管理器.{0,6}(?:打不开|无法打开|闪退)|(?:not|unable to|cannot|can't)\s+(?:collect|export|access|upload)\b.{0,30}\blogs?\b/i;
             const isSuggestion = /功能(?:建议|请求)|改进建议|请求适配|建议(?:增加|适配|支持)|(?:能否|可否|能不能|能)[^。.!?\n]{0,10}(?:调整到|增加|添加|支持|适配)|\bfeature request\b/i;
             const hasText = line => {
               const value = line.trim().replace(/^(?:>\s*|#{1,6}\s+|[-+*]\s+|\d+[.)](?:\s+|$))+/, '')
@@ -85,19 +88,23 @@ jobs:
               return /[\p{L}\p{N}]/u.test(content) && !placeholder.test(content) &&
                 !/^(?:Zygisk|Xposed|Magisk|KernelSU|APatch|LSPosed|Vector)$/i.test(content);
             };
-            const hasReport = sections.report.some(hasText) || screenshot.test(sections.report.join('\n'));
+            const hasReport = sections.report.some(hasText) || screenshot.test(visibleBody) || logEvidence.test(visibleBody);
             const subject = [issue.title ?? '', ...sections.report, ...sections.environment, ...sections.framework]
               .join('\n').replace(/\[zygisk\s*\/\s*xposed\]/gi, '');
             const suggestion = hasReport && isSuggestion.test(subject);
             let frameworkProvided = frameworkHint.test(subject) || sections.framework.some(line => /不确定|不知道|\bnot sure\b/i.test(line));
-            if (!suggestion && !frameworkProvided && issue.comments > 0) {
+            const hasLogEvidence = text => attachment.test(text) || logEvidence.test(text) || unavailableLogs.test(text);
+            let logsProvided = hasLogEvidence(visibleBody) || sections.logs.some(hasText);
+            if (!suggestion && (!frameworkProvided || !logsProvided) && issue.comments > 0) {
               const comments = await github.paginate(issues.listComments, { ...params, per_page: 100 });
               const followUp = comments.filter(comment => comment.user?.type !== 'Bot').map(comment => comment.body ?? '').join('\n');
-              frameworkProvided = frameworkHint.test(followUp);
+              frameworkProvided ||= frameworkHint.test(followUp);
+              logsProvided ||= hasLogEvidence(followUp);
             }
             const missing = [
               ...(!hasReport ? ['问题描述或能说明问题的截图'] : []),
               ...(!frameworkProvided && !suggestion ? ['插件类型（Zygisk、Xposed，或不确定）'] : []),
+              ...(!logsProvided && !suggestion ? ['系统日志、附件，或无法提供的原因'] : []),
             ];
             if (issue.state === 'open' && !missing.length) {
               core.info(`Issue #${issueNumber} kept open: matches the report requirements.`);
@@ -129,6 +136,8 @@ jobs:
               '这条反馈缺少以下内容，已自动关闭。请编辑正文补齐，复查通过后会自动重新打开。',
               '',
               ...missing.map(item => `- ${item}`),
+              '',
+              '[日志收集指引](https://github.com/eritpchy/FingerprintPay/blob/main/.github/issue-guides/collect-logs.md)',
             ].join('\n');
             const previousNotice = timeline.slice(lastTransition + 1).findLast(isNotice);
             if (!previousNotice) await issues.createComment({ ...params, body: notice });
