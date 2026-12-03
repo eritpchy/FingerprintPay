@@ -1,4 +1,4 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
   - name: 日志收集指引 Log Collection Guide
     url: https://github.com/eritpchy/FingerprintPay/blob/main/.github/issue-guides/collect-logs.md

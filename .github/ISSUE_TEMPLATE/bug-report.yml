@@ -1,0 +1,35 @@
+name: 🐛 问题反馈 Bug report
+description: 反馈指纹支付的问题。 Report a FingerprintPay issue.
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简述遇到的问题。可以附截图或写上复现步骤。
+    validations:
+      required: true
+  - type: dropdown
+    id: plugin-type
+    attributes:
+      label: 插件类型
+      options:
+        - Zygisk
+        - Xposed
+        - 不确定
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 环境信息
+      description: 可以填写设备、系统、指纹支付和支付应用版本。
+      placeholder: 例如 OnePlus 12 / ColorOS 14 / FingerprintPay 8.0.0 / 微信 8.0.x
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或无法提供的原因
+      description: |
+        附脱敏日志，或简述无法提供的原因。功能建议可填「功能建议，无日志」。
+        [按平台查看日志收集指引](https://github.com/eritpchy/FingerprintPay/blob/main/.github/issue-guides/collect-logs.md)
+    validations:
+      required: true

@@ -44,26 +44,70 @@ jobs:
             if (issue.state === 'closed' && issue.state_reason !== 'not_planned') return;
 
             const body = issue.body ?? '';
-            const templateHeadings = [
-              '问题描述 Describe the Bug', '复现步骤 Steps to Reproduce', '环境信息 Environment',
-              '日志或截图（可选） Logs or Screenshots (Optional)',
-              'bug描述 Describe the Bug', '重现步骤 To Reproduce', '环境信息 Environment Information',
-              '其他补充信息 Additional Supplementary Information',
-            ];
-            const environmentField = /^(?:设备和系统|指纹支付版本|插件类型和框架版本|应用和版本|设备名称|系统版本|插件版本|插件类型|应用名称|应用版本)\s*[:：]/;
-            const placeholder = /^(?:todo|tbd|n\/?a|none|unknown|填写|请填写|待补充|无|暂无|未知|不适用|请清晰简洁的描述这个bug|请提供视频或文字描述您出现问题时候的操作路径|如果你还有其他需要补充的内容，请写在这里)[.。:：]?$/i;
-            const hasReport = body.replace(/<!--[^]*?(?:-->|$)/g, '').split(/\r?\n/).some(line => {
+            const visibleBody = body.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+            const sections = { report: [], environment: [], framework: [], logs: [] };
+            const headings = {
+              report: /^(?:问题描述|bug描述|复现步骤|重现步骤|其他补充信息|description\b|bug description\b|describe the bug\b|steps to reproduce\b|additional information\b)/i,
+              environment: /^(?:环境信息|environment\b)/i,
+              framework: /^(?:插件类型|加载方式|框架|plugin type\b|framework\b)/i,
+              logs: /^(?:日志|相关日志|附加日志|logs?\b|relevant log\b)/i,
+            };
+            let section = 'report';
+            let fence;
+            for (const line of visibleBody.split(/\r?\n/)) {
+              const delimiter = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+              if (delimiter) {
+                if (!fence) fence = delimiter[1];
+                else if (delimiter[1][0] === fence[0] && delimiter[1].length >= fence.length && !delimiter[2].trim()) fence = undefined;
+                continue;
+              }
+              const heading = !fence && line.trim().match(/^(?:#{1,6}\s+(.+?)\s*#*|\*\*(.+?)\*\*)\s*$/);
+              if (!heading) sections[section].push(line);
+              else {
+                const name = heading[1] ?? heading[2];
+                const namedSection = Object.keys(headings).find(key => headings[key].test(name));
+                if (namedSection) section = namedSection;
+                else if (heading[1]) section = 'report';
+                else sections[section].push(line);
+              }
+            }
+
+            const environmentField = /^(?:设备和系统|指纹支付版本|插件类型和框架版本|应用和版本|设备名称|设备|机型|系统版本|系统|插件版本|插件类型|应用名称|应用版本|device|os|version|app version|framework)\s*[:：]/i;
+            const placeholder = /^(?:todo|tbd|n\/?a|none|unknown|_?no response_?|填写|请填写|待补充|无|暂无|未知|不确定|不适用|无日志|没有日志|暂未提供|请清晰简洁的描述这个bug|请提供视频或文字描述您出现问题时候的操作路径|如果你还有其他需要补充的内容，请写在这里)[.。:：]?$/i;
+            const frameworkHint = /\b(?:zygisk|xposed|magisk|kernelsu|apatch|lsposed|vector)\b/i;
+            const screenshot = /!\[[^\]]*\]\([^)]+\)|<img\b|https:\/\/github\.com\/user-attachments\/assets\//i;
+            const logEvidence = /https?:\/\/[^\s)>"']+\.(?:log|txt|zip|gz|tgz)(?=[?#\s)>"']|$)|\b(?:FATAL EXCEPTION|Caused by:|AndroidRuntime\s*:|logcat\s*:)|^\s*\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}/im;
+            const unavailableLogs = /(?:无法|不能|没法|没能|未能)[^\n。；]{0,16}(?:复现|收集|获取|导出|上传|提供|连接|日志|adb)|(?:没看到|找不到|无法找到|未找到|不知道怎么)[^\n。；]{0,16}日志|(?:没有|没带|没有可用的)电脑|管理器.{0,6}(?:打不开|无法打开|闪退)|(?:not|unable to|cannot|can't)\s+(?:collect|export|access|upload)\b.{0,30}\blogs?\b/i;
+            const isSuggestion = /功能(?:建议|请求)|改进建议|请求适配|建议(?:增加|适配|支持)|(?:能否|可否|能不能|能)[^。.!?\n]{0,10}(?:调整到|增加|添加|支持|适配)|\bfeature request\b/i;
+            const hasText = line => {
               const value = line.trim().replace(/^(?:>\s*|#{1,6}\s+|[-+*]\s+|\d+[.)](?:\s+|$))+/, '')
                 .replace(/[*_]/g, '').trim();
-              if (/^(?:`{3,}|~{3,})/.test(value) || templateHeadings.includes(value) || environmentField.test(value)) return false;
+              if (/^(?:`{3,}|~{3,})/.test(value) || environmentField.test(value)) return false;
               const content = value.replace(/[`\[\]()<>]/g, '').trim();
-              return /[\p{L}\p{N}]/u.test(content) && !placeholder.test(content);
-            });
-            if (issue.state === 'open' && hasReport) {
-              core.info(`Issue #${issueNumber} kept open: report content is present.`);
+              return /[\p{L}\p{N}]/u.test(content) && !placeholder.test(content) &&
+                !/^(?:Zygisk|Xposed|Magisk|KernelSU|APatch|LSPosed|Vector)$/i.test(content);
+            };
+            const hasReport = sections.report.some(hasText) || screenshot.test(visibleBody) || logEvidence.test(visibleBody);
+            const subject = `${issue.title ?? ''}\n${visibleBody.replace(/\[zygisk\s*\/\s*xposed\]/gi, '')}`;
+            const suggestion = hasReport && isSuggestion.test(subject);
+            let frameworkProvided = frameworkHint.test(subject) || sections.framework.some(line => /不确定|不知道|\bnot sure\b/i.test(line));
+            let logsProvided = logEvidence.test(visibleBody) || sections.logs.some(hasText) || unavailableLogs.test(visibleBody);
+            if (!suggestion && (!frameworkProvided || !logsProvided) && issue.comments > 0) {
+              const comments = await github.paginate(issues.listComments, { ...params, per_page: 100 });
+              const followUp = comments.filter(comment => comment.user?.type !== 'Bot').map(comment => comment.body ?? '').join('\n');
+              frameworkProvided ||= frameworkHint.test(followUp);
+              logsProvided ||= logEvidence.test(followUp) || unavailableLogs.test(followUp);
+            }
+            const missing = [
+              ...(!hasReport ? ['问题描述或能说明问题的截图'] : []),
+              ...(!frameworkProvided && !suggestion ? ['插件类型（Zygisk、Xposed，或不确定）'] : []),
+              ...(!logsProvided && !suggestion ? ['脱敏日志，或一句无法提供日志的原因'] : []),
+            ];
+            if (issue.state === 'open' && !missing.length) {
+              core.info(`Issue #${issueNumber} kept open: matches the report requirements.`);
               return;
             }
-            if (issue.state === 'closed' && !hasReport) return;
+            if (issue.state === 'closed' && missing.length) return;
 
             const timeline = await github.paginate(issues.listEventsForTimeline, { ...params, per_page: 100 });
             const isTransition = item => ['closed', 'reopened'].includes(item.event);
@@ -86,9 +130,11 @@ jobs:
 
             const notice = [
               botMarker,
-              '请在正文简单描述遇到的问题，也可以附上能说明问题的截图或日志。补充后会自动重新打开。',
+              '这条反馈缺少以下内容，已自动关闭。请编辑正文补齐，复查通过后会自动重新打开。',
               '',
-              'Add a short description, screenshot, or log to the issue body and it will reopen automatically.',
+              ...missing.map(item => `- ${item}`),
+              '',
+              '[日志收集指引](https://github.com/eritpchy/FingerprintPay/blob/main/.github/issue-guides/collect-logs.md)',
             ].join('\n');
             const previousNotice = timeline.slice(lastTransition + 1).findLast(isNotice);
             if (!previousNotice) await issues.createComment({ ...params, body: notice });
@@ -100,7 +146,7 @@ jobs:
             if (current.state === 'open' && !current.locked && (current.body ?? '') === body &&
                 !current.labels.some(label => label.name === 'issue-policy-exempt')) {
               await issues.update({ ...params, state: 'closed', state_reason: 'not_planned' });
-              core.info(`Issue #${issueNumber} closed: no report content was provided.`);
+              core.info(`Issue #${issueNumber} closed: ${missing.join(' / ')}.`);
             } else {
               core.info(`Issue #${issueNumber} changed during review; no closure was made.`);
             }
