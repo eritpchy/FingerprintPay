@@ -38,6 +38,10 @@ public final class RuntimeWorker implements AutoCloseable {
         CredentialStore credentials = new CredentialStore(owner, directory);
         settings = new RuntimeSettings(owner, credentials, directory);
         settings.sensorContext(context);
+        if (backend == WindowIdentity.Backend.Xposed) {
+            try { settings.restoreSkippedVersion(context); }
+            catch (Exception error) { android.util.Log.w("FingerprintPay", "Could not restore skipped version", error); }
+        }
         envelopes = new EnrollmentEnvelope(owner);
         thread = new HandlerThread("FingerprintPay-worker", android.os.Process.THREAD_PRIORITY_BACKGROUND); thread.start();
         handler = new Handler(thread.getLooper());

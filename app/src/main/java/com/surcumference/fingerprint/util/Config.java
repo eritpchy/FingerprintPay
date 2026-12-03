@@ -133,15 +133,13 @@ public final class Config {
         String key = skipKey();
         JSONObject current = read();
         String previous = current.getJSONObject("globals").optString(key);
-        if (value.equals(previous)) return;
-        if (!previous.isEmpty() && StringUtils.isAppNewVersion(value, previous))
-            throw new IllegalStateException("A newer release has already been skipped");
+        if (StringUtils.isSameOrOlderAppVersion(value, previous)) return;
         JSONObject updated = store.request(request("patch").put("revision", current.getLong("revision"))
                 .put("values", new JSONObject().put(key, value)));
         if (!value.equals(updated.getJSONObject("globals").optString(key)))
             throw new IllegalStateException("Skipped version was not saved");
     }
-    public String getSkipVersion() { try { return read().getJSONObject("globals").optString(skipKey(), ""); } catch (Exception ignored) { return ""; } }
+    public String getSkipVersion() throws Exception { return read().getJSONObject("globals").optString(skipKey(), ""); }
     public void setLicenseAgree(boolean value) { set("license_agree", value); }
     public boolean isAutoUpdate() { return option("auto_update", true); }
 }

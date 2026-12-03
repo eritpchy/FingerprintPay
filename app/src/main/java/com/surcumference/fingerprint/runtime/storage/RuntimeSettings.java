@@ -2,6 +2,7 @@ package com.surcumference.fingerprint.runtime.storage;
 
 import android.util.AtomicFile;
 import com.surcumference.fingerprint.storage.ConfigContract;
+import com.surcumference.fingerprint.storage.LegacySkippedVersion;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -37,6 +38,18 @@ public final class RuntimeSettings {
                     .put("revision", 0).put("apps", apps).put("globals", globals);
             save(document);
         }
+    }
+
+    public synchronized void restoreSkippedVersion(android.content.Context context) throws Exception {
+        JSONObject globals = document.getJSONObject("globals");
+        if (globals.has("skip_xposed")) return;
+        String version = LegacySkippedVersion.read(context);
+        if (version.isEmpty()) return;
+        JSONObject next = new JSONObject(document.toString());
+        next.getJSONObject("globals").put("skip_xposed", version);
+        next.put("revision", document.getLong("revision") + 1);
+        save(next);
+        document = next;
     }
 
     public synchronized JSONObject read(String pkg) throws Exception {

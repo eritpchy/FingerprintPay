@@ -26,6 +26,9 @@ public class GithubLatestInfo {
     @SerializedName("name")
     public String version;
 
+    @SerializedName("tag_name")
+    public String tag;
+
     @SerializedName("body")
     public String content;
 

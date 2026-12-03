@@ -5,7 +5,6 @@ import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.net.Uri;
-import android.text.TextUtils;
 
 
 import com.hjq.toast.Toaster;
@@ -22,6 +21,7 @@ import com.surcumference.fingerprint.util.ApplicationUtils;
 import com.surcumference.fingerprint.util.ActivityContext;
 import com.surcumference.fingerprint.util.Config;
 import com.surcumference.fingerprint.util.FileUtils;
+import com.surcumference.fingerprint.util.StringUtils;
 import com.surcumference.fingerprint.util.Task;
 import com.surcumference.fingerprint.util.log.L;
 import com.surcumference.fingerprint.view.DownloadView;
@@ -78,33 +78,7 @@ public class UpdateFactory {
 
                 @Override
                 public void onHasUpdate(UpdateInfo updateInfo) {
-                    if (!dontSkip && sameBackend) {
-                        if (isSkipVersion(context, updateInfo.version)) {
-                            L.d("已跳過版本: " + updateInfo.version);
-                            return;
-                        }
-                    }
-                    Toaster.cancel();
-                    UpdateInfoView updateInfoView = new UpdateInfoView(context);
-                    updateInfoView.setTitle(Lang.getString(R.id.found_new_version) + updateInfo.version);
-                    updateInfoView.setContent(updateInfo.content);
-                    if (sameBackend) {
-                        updateInfoView.withOnNeutralButtonClickListener((dialogInterface, i) -> {
-                            skipVersion(context, updateInfo.version);
-                            dialogInterface.dismiss();
-                        });
-                    } else updateInfoView.withNeutralButtonText(null);
-                    updateInfoView.withOnPositiveButtonClickListener((dialogInterface, i) -> {
-                        if (type == PluginType.Zygisk
-                                && !ModuleInstaller.isAvailable(context)) {
-                            dialogInterface.dismiss();
-                            createUpdateHandoff(context, Lang.getString(R.id.module_update_note),
-                                    R.id.open_root_manager, () -> openRootManager(context)).showInDialog();
-                        } else {
-                            downloadUpdate(context, updateInfo, dialogInterface, type);
-                        }
-                    });
-                    Task.onMain(200, updateInfoView::showInDialog);
+                    Task.onMain(200, () -> showUpdateDialog(context, updateInfo, type, dontSkip, sameBackend));
                 }
             }).doUpdateCheck();
         } catch (Exception | Error e) {
@@ -113,13 +87,60 @@ public class UpdateFactory {
         }
     }
 
-    private static void skipVersion(Context context, String version) {
+    private static void showUpdateDialog(Context context, UpdateInfo updateInfo, PluginType type,
+                                         boolean dontSkip, boolean sameBackend) {
+        if (ActivityContext.find(context) == null) return;
+        if (!dontSkip && sameBackend) {
+            try {
+                if (StringUtils.isSameOrOlderAppVersion(updateInfo.releaseVersion, Config.from(context).getSkipVersion())) {
+                    L.d("Skipping update prompt for " + updateInfo.releaseVersion);
+                    return;
+                }
+            } catch (Exception error) {
+                L.e(error);
+                return;
+            }
+        }
+        Toaster.cancel();
+        UpdateInfoView updateInfoView = new UpdateInfoView(context);
+        updateInfoView.setTitle(Lang.getString(R.id.found_new_version) + updateInfo.version);
+        updateInfoView.setContent(updateInfo.content);
+        if (sameBackend) {
+            boolean[] saving = {false};
+            updateInfoView.withOnNeutralButtonClickListener((dialogInterface, i) -> {
+                if (saving[0]) return;
+                saving[0] = true;
+                skipVersion(context, updateInfo.releaseVersion, dialogInterface, () -> saving[0] = false);
+            });
+        } else {
+            updateInfoView.withNeutralButtonText(null);
+        }
+        updateInfoView.withOnPositiveButtonClickListener((dialogInterface, i) -> {
+            if (type == PluginType.Zygisk && !ModuleInstaller.isAvailable(context)) {
+                dialogInterface.dismiss();
+                createUpdateHandoff(context, Lang.getString(R.id.module_update_note),
+                        R.id.open_root_manager, () -> openRootManager(context)).showInDialog();
+            } else {
+                downloadUpdate(context, updateInfo, dialogInterface, type);
+            }
+        });
+        updateInfoView.showInDialog();
+    }
+
+    private static void skipVersion(Context context, String version, DialogInterface dialog, Runnable retry) {
         Task.onBackground(() -> {
             try {
                 Config.from(context).setSkipVersion(version);
-                Task.onMain(() -> Toaster.showShort("已跳过该版本"));
+                Task.onMain(() -> {
+                    dialog.dismiss();
+                    Toaster.showShort("已跳过该版本");
+                });
             } catch (Exception error) {
-                Task.onMain(() -> Toaster.showShort("未能保存跳过版本"));
+                L.e(error);
+                Task.onMain(() -> {
+                    retry.run();
+                    Toaster.showShort("未能保存跳过版本，请重试");
+                });
             }
         });
     }
@@ -201,18 +222,6 @@ public class UpdateFactory {
                 if (Config.from(activity).isAutoUpdate()) UpdateFactory.doUpdateCheck(activity);
             }
         });
-    }
-
-    private static boolean isSkipVersion(Context context, String targetVersion) {
-        Config config = Config.from(context);
-        String skipVersion = config.getSkipVersion();
-        if (TextUtils.isEmpty(skipVersion)) {
-            return false;
-        }
-        if (String.valueOf(targetVersion).equals(skipVersion)) {
-            return true;
-        }
-        return false;
     }
 
     public static void installApk(Context context, File file) {

@@ -2,6 +2,7 @@ package com.surcumference.fingerprint.bean;
 
 public class UpdateInfo {
     public String version;
+    public String releaseVersion;
     public String content;
     public String url;
     public String name;
@@ -10,6 +11,7 @@ public class UpdateInfo {
 
     public UpdateInfo(String version, String content, String url, String name, long size) {
         this.version = version;
+        this.releaseVersion = version;
         this.content = content;
         this.url = url;
         this.name = name;

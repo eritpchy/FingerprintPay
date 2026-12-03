@@ -72,12 +72,16 @@ public class GithubUpdateChecker extends BaseUpdateChecker {
                         GithubLatestInfo info = new Gson().fromJson(response.body().string(), GithubLatestInfo.class);
                         if (info == null || !info.isDataComplete(mPluginType)) throw new IOException("Incomplete update data");
                         if (generation.get() != token) return;
-                        if (BuildConfig.DEBUG || StringUtils.isAppNewVersion(mLocalVersion, info.version)) {
+                        String releaseVersion = StringUtils.releaseVersion(info.tag);
+                        if (releaseVersion.isEmpty()) releaseVersion = StringUtils.releaseVersion(info.version);
+                        if (releaseVersion.isEmpty()) throw new IOException("Invalid release version");
+                        if (BuildConfig.DEBUG || StringUtils.isAppNewVersion(mLocalVersion, releaseVersion)) {
                             GithubAssetsInfo asset = info.getDownloadAssetsInfo(mPluginType);
                             UpdateInfo update = new UpdateInfo(info.version,
                                     appendUpdateExtInfo(info.content, info.date, info.contentUrl),
                                     asset.url, asset.name, asset.size);
                             update.digest = asset.digest;
+                            update.releaseVersion = releaseVersion;
                             onHasUpdate(update);
                         } else onNoUpdate();
                         return;
