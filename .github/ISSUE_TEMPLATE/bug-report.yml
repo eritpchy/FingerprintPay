@@ -27,9 +27,7 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: 日志或无法提供的原因
+      label: 日志（选填）
       description: |
-        附脱敏日志，或简述无法提供的原因。功能建议可填「功能建议，无日志」。
+        有相关日志时可脱敏后上传。
         [按平台查看日志收集指引](https://github.com/eritpchy/FingerprintPay/blob/main/.github/issue-guides/collect-logs.md)
-    validations:
-      required: true
