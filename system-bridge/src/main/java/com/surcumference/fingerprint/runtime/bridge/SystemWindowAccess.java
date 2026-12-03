@@ -112,7 +112,10 @@ public final class SystemWindowAccess {
             try { fullScreen = ((Number) Reflection.call(task, "getWindowingMode")).intValue() == 1; }
             catch (NoSuchMethodException legacy) {
                 try { fullScreen = Boolean.TRUE.equals(Reflection.field(task, "mFullscreen")); }
-                catch (NoSuchFieldException unavailable) { fullScreen = false; }
+                catch (NoSuchFieldException unavailable) {
+                    fullScreen = android.os.Build.VERSION.SDK_INT < 28
+                            && Boolean.TRUE.equals(Reflection.call(state, "inFullscreenContainer"));
+                }
             }
             result = new Window(attrs.packageName, activity, uid, displayId, taskId, client, frame,
                     fullScreen && frame.height() > frame.width());
@@ -231,14 +234,14 @@ public final class SystemWindowAccess {
     }
 
     private Object focusedStateLocked() throws ReflectiveOperationException {
-        if (android.os.Build.VERSION.SDK_INT < 26) return Reflection.field(service, "mCurrentFocus");
+        if (android.os.Build.VERSION.SDK_INT < 28) return Reflection.field(service, "mCurrentFocus");
         Object display = focusedDisplayLocked();
         return display == null ? null : Reflection.field(display, "mCurrentFocus");
     }
 
     private Object topology() throws ReflectiveOperationException {
         synchronized (lock) {
-            Object display = android.os.Build.VERSION.SDK_INT < 26 ? null : focusedDisplayLocked();
+            Object display = android.os.Build.VERSION.SDK_INT < 28 ? null : focusedDisplayLocked();
             int id = display == null ? 0 : ((Number) Reflection.call(display, "getDisplayId")).intValue();
             Object focus = focusedStateLocked();
             IBinder focused = focus == null ? null : ((IInterface) Reflection.field(focus, "mClient")).asBinder();

@@ -68,6 +68,7 @@ final class PaymentSnapshots implements AutoCloseable {
         try {
             int format = jdTextSnapshot(target) ? 1 : target.format;
             encoded = capture.read(target, format);
+            long snapshotAt = captureTimestamp(format, started);
             ViewTree tree = format == 0 ? EncodedViewDecoder.decode(encoded)
                     : TextViewDecoder.decode(encoded, target.frame.left, target.frame.top);
             PaymentPresentation current = new PaymentPresentation(tree);
@@ -85,13 +86,18 @@ final class PaymentSnapshots implements AutoCloseable {
             presentation = current;
             boolean selecting = current.showsAny(selectors);
             return new Probe(current, selecting, candidate != null && !selecting,
-                    selecting || candidate == null ? null : credentialVersion == 0 ? missing(target, candidate, started)
-                    : candidate.stableIds ? snapshot(target, candidate, tree, text, started, credentialVersion) : null);
+                    selecting || candidate == null ? null : credentialVersion == 0 ? missing(target, candidate, snapshotAt)
+                    : candidate.stableIds ? snapshot(target, candidate, tree, text, snapshotAt, credentialVersion) : null);
         } finally {
             probeMillis = SystemClock.elapsedRealtime() - started;
             if (encoded != null) Arrays.fill(encoded, (byte) 0);
             if (text != null && text != encoded) Arrays.fill(text, (byte) 0);
         }
+    }
+
+    private static long captureTimestamp(int format, long started) {
+        // The legacy text dump streams its hierarchy. The bridge validates focus and revision again when it finishes.
+        return format == 1 && android.os.Build.VERSION.SDK_INT < 28 ? SystemClock.elapsedRealtime() : started;
     }
 
     private boolean jdTextSnapshot(WorkerBridge.Target target) {
@@ -116,6 +122,7 @@ final class PaymentSnapshots implements AutoCloseable {
                     || credentialVersion != 0 && textWindow != null && textWindow.sameWindow(target.identity)) ? 1 : target.format;
             long capturing = SystemClock.elapsedRealtime();
             encoded = capture.read(target, format);
+            snapshotAt = captureTimestamp(format, started);
             captureMillis += SystemClock.elapsedRealtime() - capturing;
             TextViewDecoder.Snapshot exported = format == 1 ? TextViewDecoder.inspect(encoded, target.frame.left, target.frame.top) : null;
             if (format == 1) text = encoded;
@@ -140,6 +147,7 @@ final class PaymentSnapshots implements AutoCloseable {
                     snapshotAt = SystemClock.elapsedRealtime();
                     text = capture.read(target, 1);
                     captureMillis += SystemClock.elapsedRealtime() - snapshotAt;
+                    snapshotAt = captureTimestamp(1, snapshotAt);
                     try {
                         exported = TextViewDecoder.inspect(text, target.frame.left, target.frame.top);
                         tree = exported.tree;

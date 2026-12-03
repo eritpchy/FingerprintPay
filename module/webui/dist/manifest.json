@@ -78,8 +78,8 @@
       "bytes": 1342
     },
     "index.html": {
-      "sourceSha256": "44ce23d7a7d3c2fa6e6042b701b77c5e55508b0f16d6361d50e17fe96cd174a7",
-      "sha256": "9beed13bc4204fa49742253ae3e6428b60dd962a49e9ce828029ddf8dfde2e09",
+      "sourceSha256": "b2b98dc3b8f8602b4ac1c78cf899a11acdc9baa8cc4c9fa369b57dc8171120b5",
+      "sha256": "5bf98c1f82b4adafa16f0d304a4ddbc5abca5f34c4a7dfa5d193e49393160787",
       "bytes": 15859
     },
     "module-update.js": {

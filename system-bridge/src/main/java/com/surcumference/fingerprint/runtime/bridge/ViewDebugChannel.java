@@ -17,6 +17,7 @@ public final class ViewDebugChannel {
     public enum Format { ENCODED, TEXT }
     private static final int MAX_BYTES = 4 * 1024 * 1024;
     private static final int TIMEOUT_MS = 750;
+    private static final int LEGACY_TEXT_TIMEOUT_MS = 2500;
     private final Semaphore active = new Semaphore(1);
     private final byte[] buffer = new byte[16384];
 
@@ -41,7 +42,8 @@ public final class ViewDebugChannel {
             originalFlags = Os.fcntlInt(destination.getFileDescriptor(), OsConstants.F_GETFL, 0);
             Os.fcntlInt(destination.getFileDescriptor(), OsConstants.F_SETFL, originalFlags | OsConstants.O_NONBLOCK);
             pipe = ParcelFileDescriptor.createPipe();
-            long deadline = SystemClock.elapsedRealtime() + TIMEOUT_MS;
+            int timeout = format == Format.TEXT && android.os.Build.VERSION.SDK_INT < 28 ? LEGACY_TEXT_TIMEOUT_MS : TIMEOUT_MS;
+            long deadline = SystemClock.elapsedRealtime() + timeout;
             Reflection.call(client, "executeCommand", new Class<?>[]{String.class, String.class, ParcelFileDescriptor.class},
                     format == Format.ENCODED ? "DUMP_ENCODED" : "DUMP", "", pipe[1]);
             pipe[1].close();

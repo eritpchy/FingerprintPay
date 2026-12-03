@@ -19,6 +19,7 @@ public final class SystemBiometric {
         default void promptBounds(android.graphics.Rect bounds) { }
     }
     private final Object service;
+    private final boolean fingerprintOnly;
     private final Context context;
     private final Handler handler;
     private final Class<?> promptType, receiverType, preAuthType;
@@ -58,7 +59,23 @@ public final class SystemBiometric {
         if (android.os.Process.myUid() != 1000) throw new SecurityException("System process required");
         this.context = context;
         com.surcumference.fingerprint.sensor.SensorLocation.underDisplay(context);
-        Object binder = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "biometric");
+        Method getService = Class.forName("android.os.ServiceManager").getMethod("getService", String.class);
+        fingerprintOnly = android.os.Build.VERSION.SDK_INT < 28;
+        if (fingerprintOnly) {
+            Object fingerprint = getService.invoke(null, "fingerprint");
+            if (fingerprint == null) throw new MissingServiceException();
+            if (!fingerprint.getClass().getName().startsWith("com.android.server.fingerprint.FingerprintService$"))
+                throw new IllegalStateException("Local fingerprint service unavailable");
+            service = Reflection.field(fingerprint, "this$0");
+            handler = (Handler) Reflection.field(service, "mHandler");
+            new DirectFingerprint();
+            promptType = receiverType = preAuthType = null;
+            preAuthenticate = null;
+            sessionField = null;
+            preAuthUser = requestIds = false;
+            return;
+        }
+        Object binder = getService.invoke(null, "biometric");
         if (binder == null) throw new MissingServiceException();
         if (!binder.getClass().getName().startsWith("com.android.server.biometrics.BiometricService$"))
             throw new IllegalStateException("Local biometric service unavailable");
@@ -145,14 +162,19 @@ public final class SystemBiometric {
                 || presentation > RuntimeProtocol.PROMPT_UNDER_DISPLAY || display < 0 || packageName == null)
             throw new IllegalStateException("Biometric request unavailable");
         int profile = BiometricUserResolver.credentialOwner(context, user);
-        Request request = new Request(owner, profile, operation, title, presentation, display, result);
+        Request request = new Request(owner, profile, operation, title, presentation(presentation), display, result);
         request.packageName = packageName;
         owner.linkToDeath(request, 0); active = request;
         if (!handler.post(() -> start(request)) || !handler.postDelayed(request.expiry, 60000)) finish(request, false, 1);
     }
 
+    int presentation(int requested) {
+        return fingerprintOnly && requested == RuntimeProtocol.PROMPT_SYSTEM ? RuntimeProtocol.PROMPT_DIALOG : requested;
+    }
+
     public boolean supportsLegacyPrompt(String packageName) {
         if (packageName == null || packageName.length() > 128) return false;
+        if (fingerprintOnly) return true;
         try {
             IBinder binder = (IBinder) Class.forName("android.os.ServiceManager")
                     .getMethod("getService", String.class).invoke(null, "fingerprint");
@@ -171,11 +193,15 @@ public final class SystemBiometric {
         try {
             KeyguardManager keyguard = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
             if (keyguard == null || keyguard.isKeyguardLocked() || !request.owner.isBinderAlive()
-                    || SystemClock.elapsedRealtime() >= request.deadline || Reflection.field(service, sessionField) != null)
+                    || SystemClock.elapsedRealtime() >= request.deadline || !fingerprintOnly && Reflection.field(service, sessionField) != null)
                 throw new IllegalStateException("Biometric service busy or locked");
             int foreground = (Integer) Class.forName("android.app.ActivityManager").getMethod("getCurrentUser").invoke(null);
             if (BiometricUserResolver.credentialOwner(context, foreground) != request.user)
                 throw new SecurityException("Biometric user changed");
+            if (fingerprintOnly) {
+                startDirect(request, -1);
+                return;
+            }
             List<?> sensors = (List<?>) Reflection.field(service, "mSensors");
             List<Integer> allowed = new ArrayList<>();
             for (Object sensor : sensors) if (((Number) Reflection.field(sensor, "modality")).intValue() == 2
@@ -210,32 +236,7 @@ public final class SystemBiometric {
                         || request.presentation == RuntimeProtocol.PROMPT_HIDDEN)
                         && !supportsLegacyPrompt(request.packageName))
                     throw new IllegalStateException("Direct under-display authentication unavailable");
-                android.view.Display display = ((android.hardware.display.DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE)).getDisplay(request.display);
-                if (display == null) throw new IllegalStateException("Authentication display unavailable");
-                request.sensorChanged = () -> handler.post(() -> {
-                            synchronized (SystemBiometric.this) {
-                                if (active != request || !display.isValid()) return;
-                                try {
-                                    android.graphics.Rect found = com.surcumference.fingerprint.sensor.SensorLocation.bounds(
-                                            com.surcumference.fingerprint.sensor.SensorLocation.cached(context, display, allowed.get(0), null));
-                                    if (!java.util.Objects.equals(found, request.sensor)) showPrompt(request, display, allowed.get(0));
-                                }
-                                catch (RuntimeException unavailable) { finish(request, false, 1); }
-                            }
-                        });
-                android.graphics.Rect knownSensor = com.surcumference.fingerprint.sensor.SensorLocation.bounds(
-                        com.surcumference.fingerprint.sensor.SensorLocation.cached(context, display, allowed.get(0), request.sensorChanged));
-                if (request.presentation != RuntimeProtocol.PROMPT_UNDER_DISPLAY || knownSensor != null) showPrompt(request, display, allowed.get(0));
-                else if (!handler.postDelayed(() -> {
-                    synchronized (SystemBiometric.this) {
-                        if (active == request && request.dialog == null) showPrompt(request, display, allowed.get(0));
-                    }
-                }, 650)) showPrompt(request, display, allowed.get(0));
-                request.direct = new DirectFingerprint();
-                request.direct.authenticate(request.operation, request.user, allowed.get(0), request.packageName, new DirectFingerprint.Result() {
-                    public void completed(boolean success, int error) { handler.post(() -> finish(request, success, error)); }
-                    public void rejected() { handler.post(() -> { if (active == request && request.dialog != null) request.dialog.rejected(); }); }
-                });
+                startDirect(request, allowed.get(0));
                 return;
             }
             if (requestIds)
@@ -275,6 +276,36 @@ public final class SystemBiometric {
         }
     }
 
+    private void startDirect(Request request, int sensorId) throws Exception {
+        android.hardware.display.DisplayManager displays =
+                (android.hardware.display.DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
+        android.view.Display display = displays == null ? null : displays.getDisplay(request.display);
+        if (display == null) throw new IllegalStateException("Authentication display unavailable");
+        request.sensorChanged = () -> handler.post(() -> {
+            synchronized (SystemBiometric.this) {
+                if (active != request || !display.isValid()) return;
+                try {
+                    android.graphics.Rect found = com.surcumference.fingerprint.sensor.SensorLocation.bounds(
+                            com.surcumference.fingerprint.sensor.SensorLocation.cached(context, display, sensorId, null));
+                    if (!java.util.Objects.equals(found, request.sensor)) showPrompt(request, display, sensorId);
+                } catch (RuntimeException unavailable) { finish(request, false, 1); }
+            }
+        });
+        android.graphics.Rect knownSensor = com.surcumference.fingerprint.sensor.SensorLocation.bounds(
+                com.surcumference.fingerprint.sensor.SensorLocation.cached(context, display, sensorId, request.sensorChanged));
+        if (request.presentation != RuntimeProtocol.PROMPT_UNDER_DISPLAY || knownSensor != null) showPrompt(request, display, sensorId);
+        else if (!handler.postDelayed(() -> {
+            synchronized (SystemBiometric.this) {
+                if (active == request && request.dialog == null) showPrompt(request, display, sensorId);
+            }
+        }, 650)) showPrompt(request, display, sensorId);
+        request.direct = new DirectFingerprint();
+        request.direct.authenticate(request.operation, request.user, sensorId, request.packageName, new DirectFingerprint.Result() {
+            public void completed(boolean success, int error) { handler.post(() -> finish(request, success, error)); }
+            public void rejected() { handler.post(() -> { if (active == request && request.dialog != null) request.dialog.rejected(); }); }
+        });
+    }
+
     private void showPrompt(Request request, android.view.Display display, int sensorId) {
         request.sensor = com.surcumference.fingerprint.sensor.SensorLocation.bounds(
                 com.surcumference.fingerprint.sensor.SensorLocation.cached(context, display, sensorId, null));
@@ -290,7 +321,7 @@ public final class SystemBiometric {
         if (request == null && SystemClock.elapsedRealtime() < finishingUntil) request = finishing;
         if (request == null || !request.owner.equals(owner) || !owner.isBinderAlive()) return false;
         try {
-            Object current = Reflection.field(service, sessionField);
+            Object current = fingerprintOnly ? null : Reflection.field(service, sessionField);
             DirectFingerprint direct = request.direct;
             return current == null && (request == finishing || direct != null && direct.authenticating())
                     || current != null && current == ownedSession(request);
@@ -308,7 +339,7 @@ public final class SystemBiometric {
     }
 
     private Object ownedSession(Request request) throws ReflectiveOperationException {
-        Object session = Reflection.field(service, sessionField);
+        Object session = fingerprintOnly ? null : Reflection.field(service, sessionField);
         if (session == null) return null;
         Object token;
         try { token = Reflection.field(session, "mToken"); }

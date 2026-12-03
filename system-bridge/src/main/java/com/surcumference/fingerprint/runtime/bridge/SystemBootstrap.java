@@ -41,7 +41,7 @@ public final class SystemBootstrap extends Binder {
     private final Map<IBinder, SystemWindowAccess.Window> attemptedWindows = java.util.Collections.synchronizedMap(new HashMap<>());
     private volatile int backends, state = RuntimeProtocol.STARTING;
     private String diagnosticCode;
-    private int availabilityChecks;
+    private int availabilityChecks, fingerprintChecks;
     private SystemWindowAccess windows;
     private volatile WindowEvents events;
     private TouchGuard guard;
@@ -128,6 +128,13 @@ public final class SystemBootstrap extends Binder {
             }
             try { biometric = new SystemBiometric(windows.context()); }
             catch (ReflectiveOperationException | RuntimeException unavailable) {
+                if (unavailable instanceof SystemBiometric.MissingServiceException
+                        && android.os.Build.VERSION.SDK_INT < 28
+                        && windows.context().getPackageManager().hasSystemFeature("android.hardware.fingerprint")
+                        && ++fingerprintChecks < 30) {
+                    handler.postDelayed(this::initialize, 500);
+                    return;
+                }
                 String code = unavailable instanceof SystemBiometric.MissingServiceException ? "FP-BIO-MISSING" : "FP-BIO-INIT";
                 reportUnavailable(code, unavailable);
                 capabilityCode = capabilityCode == null ? code : capabilityCode + ", " + code;
@@ -540,7 +547,7 @@ public final class SystemBootstrap extends Binder {
                                             throw new SecurityException("Payment flow already attempted");
                                         attemptedWindows.put(leaseWindow.token, leaseWindow);
                                     }
-                                    guard.suspend(requestedLease, presentation != RuntimeProtocol.PROMPT_SYSTEM); prompt = true;
+                                    guard.suspend(requestedLease, biometric.presentation(presentation) != RuntimeProtocol.PROMPT_SYSTEM); prompt = true;
                                 }
                                 biometric.authenticate(worker, user, operation, title, presentation, leaseWindow == null ? 0 : leaseWindow.displayId,
                                         leaseWindow == null ? "android" : leaseWindow.packageName, new SystemBiometric.Result() {

@@ -29,11 +29,15 @@ final class FingerprintPromptLayout {
         float density = context.getResources().getDisplayMetrics().density;
         int gap = Math.round(20 * density);
         Point size = new Point(); display.getRealSize(size);
-        android.graphics.Insets safe = ((WindowManager) context.getSystemService(Context.WINDOW_SERVICE))
-                .getMaximumWindowMetrics().getWindowInsets().getInsetsIgnoringVisibility(
-                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+        Rect safe = new Rect();
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.graphics.Insets insets = ((WindowManager) context.getSystemService(Context.WINDOW_SERVICE))
+                    .getMaximumWindowMetrics().getWindowInsets().getInsetsIgnoringVisibility(
+                            WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            safe.set(insets.left, insets.top, insets.right, insets.bottom);
+        }
         Rect sensor = sensor(context, display, sensorId, size);
-        underDisplay = underDisplay && sensor != null && size.x < size.y
+        underDisplay = underDisplay && android.os.Build.VERSION.SDK_INT >= 30 && sensor != null && size.x < size.y
                 && context.getResources().getConfiguration().fontScale <= 1.5f;
         int width = underDisplay ? size.x - safe.left - safe.right
                 : Math.min(Math.round(380 * density), size.x - safe.left - safe.right - gap * 2);
