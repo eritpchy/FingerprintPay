@@ -18,7 +18,7 @@ final class EditableKeys {
         return result;
     }
     private static Map<Character, int[]> codes() {
-        KeyCharacterMap map = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+        KeyCharacterMap map = PrintableKey.virtualKeyboard();
         Map<Character, int[]> result = new HashMap<>();
         for (char character = 32; character <= 126; character++) {
             KeyEvent[] events = map.getEvents(new char[]{character});
