@@ -344,12 +344,6 @@ public final class SystemBiometric {
         return request != null && request.owner.equals(owner);
     }
 
-    IBinder promptWindow(IBinder owner) {
-        Request request = active;
-        FingerprintDialog dialog = request == null || !request.owner.equals(owner) ? null : request.dialog;
-        return dialog == null ? null : dialog.windowToken();
-    }
-
     android.graphics.Rect sensorBounds(IBinder owner) {
         Request request = active;
         return request != null && request.owner.equals(owner) && request.sensor != null ? new android.graphics.Rect(request.sensor) : null;

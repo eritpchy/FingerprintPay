@@ -268,7 +268,7 @@ public final class SystemBootstrap extends Binder {
             java.util.List<SystemWindowAccess.Window> attempted;
             synchronized (attemptedWindows) { attempted = new ArrayList<>(attemptedWindows.values()); }
             for (SystemWindowAccess.Window old : attempted) if (!windows.registered(old)) attemptedWindows.remove(old.token);
-            SystemWindowAccess.Window next = backends == 3 ? null : windows.focused(TARGETS);
+            SystemWindowAccess.Window next = backends == 3 ? null : windows.paymentWindow(TARGETS);
             SystemWindowAccess.Window previous = target;
             for (Peer peer : peers.values()) if (biometric != null) {
                 if (peer.lease != null && peer.leaseWindow != null) {
@@ -567,7 +567,6 @@ public final class SystemBootstrap extends Binder {
                             try {
                                 if (requestedLease != null) {
                                     if (leaseWindow == null || !guard.valid(requestedLease)) throw new SecurityException("Payment lease expired");
-                                    windows.requireUnobscured(leaseWindow);
                                     synchronized (attemptedWindows) {
                                         if (attemptedWindows.containsKey(leaseWindow.token) || attemptedWindows.size() >= 64)
                                             throw new SecurityException("Payment flow already attempted");
@@ -618,7 +617,7 @@ public final class SystemBootstrap extends Binder {
                                 long identity = Binder.clearCallingIdentity();
                                 try {
                                     int size = windows.capture(captured, allowed(), channel,
-                                            ViewDebugChannel.Format.values()[format], destination, currentWindow, capturePrompt(captured));
+                                            ViewDebugChannel.Format.values()[format], destination, currentWindow);
                                     if (!currentWindow.isCurrent()) {
                                         android.util.Log.w("FingerprintPay", "FP320-CAP-REVISION_CHANGED app=" + captured.packageName
                                                 + " cause=" + currentWindow.invalidReason());
@@ -633,7 +632,6 @@ public final class SystemBootstrap extends Binder {
                             Rect keyboard = Rect.CREATOR.createFromParcel(data); long until = data.readLong(); int volume = data.readInt();
                             long nextVersion = data.readLong(); complete(data);
                             if (nextVersion <= 0) throw new SecurityException("Credential version required");
-                            windows.requireUnobscured(protectedWindow);
                             if (input == null || lease != null) throw new IllegalStateException("Input protection unavailable");
                             if (filter == null) filter = InputFilterChain.attach(guard, work -> handler.post(work));
                             if (!filter.attached()) throw new IllegalStateException("Input protection unavailable");
@@ -764,19 +762,16 @@ public final class SystemBootstrap extends Binder {
                 }
                 // Both host requests may wait independently. Revalidate the shared state before replying.
                 ViewDebugChannel.CaptureWindow current = captureFence(observed, revision, generation);
-                IBinder ownPrompt = capturePrompt(window);
                 int size = 0;
                 android.os.Bundle structure = null;
                 if (nativePath) {
                     long identity = Binder.clearCallingIdentity();
                     try {
                         size = windows.capture(window, packages, channel, ViewDebugChannel.Format.values()[format],
-                                destination, current, ownPrompt);
+                                destination, current);
                     } finally { Binder.restoreCallingIdentity(identity); }
                 } else {
-                    windows.requireUnobscured(window, ownPrompt);
                     structure = WeChatAutofill.capture(windows, window);
-                    windows.requireUnobscured(window, ownPrompt);
                 }
                 synchronized (this) {
                     if (!current.isCurrent()) {
@@ -797,12 +792,6 @@ public final class SystemBootstrap extends Binder {
             } finally {
                 if (destination != null) try { destination.close(); } catch (java.io.IOException ignored) { }
             }
-        }
-
-        private IBinder capturePrompt(SystemWindowAccess.Window window) {
-            TouchGuard.Session currentLease = lease;
-            return prompt && currentLease != null && window.sameTarget(leaseWindow) && guard.valid(currentLease)
-                    && biometric != null ? biometric.promptWindow(worker) : null;
         }
 
         private boolean usesPaymentDim() { return leaseWindow != null && leaseWindow.protectTouch && PACKAGES[0].equals(leaseWindow.packageName); }
@@ -830,7 +819,7 @@ public final class SystemBootstrap extends Binder {
                 if (usesPaymentDim()) dimmer.authorize(expected);
                 if (!current.sameTarget(windows.focused(allowed())) || windows.biometricPromptPresent(current.displayId)) {
                     if (SystemClock.elapsedRealtime() < until && biometric.ownsPrompt(worker)
-                            && (windows.biometricPromptFocused() || current.sameTarget(windows.focused(allowed()))
+                            && (windows.biometricPromptFocused() || current.sameTarget(windows.paymentWindow(allowed()))
                                 || targetAwaitingFocus(current))) {
                         handler.postDelayed(() -> completeAuthentication(callback, expected, true, 0, until), 50); return;
                     }
@@ -864,7 +853,7 @@ public final class SystemBootstrap extends Binder {
         SystemWindowAccess.Window requireTarget(IBinder token, long generation) throws Exception {
             SystemWindowAccess.Window current = target;
             if (backends != backend || current == null || current.uid / 100000 != user || !current.token.equals(token)
-                    || targetRevision != generation || !current.sameTarget(windows.focused(allowed())))
+                    || targetRevision != generation || !current.sameTarget(windows.paymentWindow(allowed())))
                 throw new SecurityException("Runtime window changed");
             return current;
         }

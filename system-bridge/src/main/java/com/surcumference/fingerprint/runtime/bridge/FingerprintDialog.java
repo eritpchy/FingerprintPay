@@ -176,7 +176,6 @@ final class FingerprintDialog implements AutoCloseable {
         TextView view = new TextView(context); view.setText(value); view.setTextSize(size);
         view.setTextColor(color); view.setGravity(Gravity.CENTER); return view;
     }
-    android.os.IBinder windowToken() { return card.getWindowToken(); }
     void rejected() { guidance.setText("未识别，请重试"); }
     @Override public void close() { bounds.changed(null); if (card.isAttachedToWindow()) manager.removeViewImmediate(card); }
 }

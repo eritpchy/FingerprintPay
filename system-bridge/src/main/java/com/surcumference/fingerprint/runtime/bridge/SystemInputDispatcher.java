@@ -53,6 +53,8 @@ public final class SystemInputDispatcher {
         boolean delivered = false;
         long caller = Binder.clearCallingIdentity();
         try {
+            if (!targeted && Build.VERSION.SDK_INT >= 26 && Build.VERSION.SDK_INT < 28
+                    && !windows.tapTargetsPayment(target, permit.x, permit.y)) return rejected("touch-target");
             if (!send(permit, MotionEvent.ACTION_DOWN, target.uid)) return rejected("down");
             if (!target.sameTarget(windows.focused(enabled))) return rejected("window-after-down");
             if (!guard.valid(session)) return rejected("lease-after-down");
