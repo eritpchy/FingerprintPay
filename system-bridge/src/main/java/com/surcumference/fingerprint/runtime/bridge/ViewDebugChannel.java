@@ -16,26 +16,40 @@ import java.util.concurrent.Semaphore;
 
 public final class ViewDebugChannel {
     public enum Format { ENCODED, TEXT }
+    public interface CaptureWindow { boolean isCurrent(); }
     private static final int MAX_BYTES = 4 * 1024 * 1024;
-    private static final int TIMEOUT_MS = 750;
+    private static final int FAST_TIMEOUT_MS = 750;
+    private static final int TEXT_TOTAL_TIMEOUT_MS = 5000;
     private static final int LEGACY_TEXT_IDLE_TIMEOUT_MS = 2500;
-    private static final int LEGACY_TEXT_TOTAL_TIMEOUT_MS = 5000;
+    private static final int LEGACY_TEXT_TOTAL_TIMEOUT_MS = 20000;
     private final Semaphore active = new Semaphore(1);
     private final byte[] buffer = new byte[16384];
 
     private static final class Transfer {
         final long started = SystemClock.elapsedRealtime();
-        final boolean legacy;
+        final boolean text;
         final long hardDeadline;
+        final CaptureWindow window;
+        final int idleTimeout;
         long idleDeadline, lastProgress = started, commandMs = -1;
         long firstRead = -1, lastRead = -1, maxReadGapMs;
         int readBytes, sentBytes;
         String phase = "COMMAND", failureCode;
 
-        Transfer(boolean legacy) {
-            this.legacy = legacy;
-            idleDeadline = started + (legacy ? LEGACY_TEXT_IDLE_TIMEOUT_MS : TIMEOUT_MS);
-            hardDeadline = legacy ? started + LEGACY_TEXT_TOTAL_TIMEOUT_MS : idleDeadline;
+        Transfer(Format format, CaptureWindow window) {
+            text = format == Format.TEXT;
+            this.window = window;
+            boolean legacy = text && android.os.Build.VERSION.SDK_INT < 30;
+            idleTimeout = legacy ? LEGACY_TEXT_IDLE_TIMEOUT_MS : FAST_TIMEOUT_MS;
+            idleDeadline = started + idleTimeout;
+            hardDeadline = started + (legacy ? LEGACY_TEXT_TOTAL_TIMEOUT_MS : text ? TEXT_TOTAL_TIMEOUT_MS : FAST_TIMEOUT_MS);
+        }
+
+        void checkCurrentWindow() throws IOException {
+            if (text && !window.isCurrent()) {
+                failureCode = "REVISION_CHANGED";
+                throw new IOException("Window changed during capture");
+            }
         }
 
         void received(int count) {
@@ -49,18 +63,18 @@ public final class ViewDebugChannel {
 
         void progress(long now) {
             lastProgress = now;
-            if (legacy) idleDeadline = now + LEGACY_TEXT_IDLE_TIMEOUT_MS;
+            if (text) idleDeadline = now + idleTimeout;
         }
 
         void expired(long now) {
-            if (!legacy || now >= hardDeadline) failureCode = "TOTAL";
+            if (!text || now >= hardDeadline) failureCode = "TOTAL";
             else if ("SINK".equals(phase)) failureCode = "SINK_IDLE";
             else failureCode = firstRead < 0 ? "FIRST_BYTE" : "SOURCE_IDLE";
         }
 
         void log(Format format, Exception error) {
             long now = SystemClock.elapsedRealtime(), elapsed = now - started;
-            if (error == null && (!legacy || elapsed < LEGACY_TEXT_IDLE_TIMEOUT_MS)) return;
+            if (error == null && (!text || elapsed < idleTimeout)) return;
             String code = error == null ? "SLOW" : failureCode == null ? phase : failureCode;
             String details = "FP320-CAP-" + code + " phase=" + phase + " format=" + format
                     + " sdk=" + android.os.Build.VERSION.SDK_INT + " elapsedMs=" + elapsed
@@ -81,11 +95,8 @@ public final class ViewDebugChannel {
         } catch (ReflectiveOperationException unavailable) { return Format.TEXT; }
     }
 
-    public static boolean usesLegacyTextExport() {
-        return android.os.Build.VERSION.SDK_INT < 30;
-    }
-
-    public int transfer(IInterface client, Format format, ParcelFileDescriptor destination) throws IOException {
+    public int transfer(IInterface client, Format format, ParcelFileDescriptor destination,
+                        CaptureWindow window) throws IOException {
         if (Looper.getMainLooper() != null && Looper.myLooper() == Looper.getMainLooper())
             throw new IOException("Window capture requires a worker thread");
         if (client == null || format == null || destination == null || !client.asBinder().isBinderAlive())
@@ -101,7 +112,8 @@ public final class ViewDebugChannel {
             originalFlags = Os.fcntlInt(destination.getFileDescriptor(), OsConstants.F_GETFL, 0);
             Os.fcntlInt(destination.getFileDescriptor(), OsConstants.F_SETFL, originalFlags | OsConstants.O_NONBLOCK);
             pipe = ParcelFileDescriptor.createPipe();
-            transfer = new Transfer(format == Format.TEXT && usesLegacyTextExport());
+            transfer = new Transfer(format, window);
+            transfer.checkCurrentWindow();
             Reflection.call(client, "executeCommand", new Class<?>[]{String.class, String.class, ParcelFileDescriptor.class},
                     format == Format.ENCODED ? "DUMP_ENCODED" : "DUMP", "", pipe[1]);
             transfer.commandMs = SystemClock.elapsedRealtime() - transfer.started;
@@ -170,6 +182,7 @@ public final class ViewDebugChannel {
 
     private static void ready(StructPollfd descriptor, Transfer transfer) throws IOException, ErrnoException {
         while (true) {
+            transfer.checkCurrentWindow();
             long deadline = Math.min(transfer.idleDeadline, transfer.hardDeadline);
             long now = SystemClock.elapsedRealtime(), remaining = deadline - now;
             if (remaining <= 0) {

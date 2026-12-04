@@ -130,7 +130,7 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
     private void post(IBinder source, int caller, Runnable work) {
         handler.post(() -> { if (source.equals(remote) && caller == systemPid) work.run(); });
     }
-    private int backend() { return owner.backend.name().equals("Zygisk") ? RuntimeProtocol.ZYGISK : RuntimeProtocol.XPOSED; }
+    int backend() { return owner.backend.name().equals("Zygisk") ? RuntimeProtocol.ZYGISK : RuntimeProtocol.XPOSED; }
     private void connect(IBinder peer, int pid, long challenge) {
         if (closed || peer.equals(remote)) return;
         IBinder.DeathRecipient nextDeath = () -> handler.post(() -> disconnected(peer));
@@ -219,9 +219,18 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
         call(RuntimeProtocol.CONNECT_USER, data -> data.writeInt(user));
     }
 
-    public int capture(Target expected, int format, ParcelFileDescriptor output) throws Exception {
+    android.os.Bundle weChatAutofill(Target target) throws Exception {
+        android.os.Bundle[] result = new android.os.Bundle[1];
+        call(RuntimeProtocol.WECHAT_AUTOFILL, data -> {
+            data.writeStrongBinder(target.token);
+            data.writeLong(target.identity.generation);
+        }, reply -> result[0] = reply.readBundle());
+        return result[0];
+    }
+
+    int capture(Target expected, int format, ParcelFileDescriptor output, boolean parallel) throws Exception {
         int[] size = new int[1];
-        call(RuntimeProtocol.CAPTURE, data -> {
+        call(parallel ? RuntimeProtocol.WECHAT_NATIVE_CAPTURE : RuntimeProtocol.CAPTURE, data -> {
             data.writeStrongBinder(expected.token); data.writeLong(expected.identity.generation); data.writeInt(format);
             output.writeToParcel(data, 0);
         }, reply -> {

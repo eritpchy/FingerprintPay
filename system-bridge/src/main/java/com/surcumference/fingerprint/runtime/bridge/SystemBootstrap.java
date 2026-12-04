@@ -509,7 +509,13 @@ public final class SystemBootstrap extends Binder {
         @Override public void onNullBinding(ComponentName name) { handler.post(this::close); }
         @Override public void binderDied() { handler.post(this::close); }
 
-        @Override protected synchronized boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
+        @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
+            if (code == RuntimeProtocol.WECHAT_NATIVE_CAPTURE || code == RuntimeProtocol.WECHAT_AUTOFILL)
+                return captureWeChat(code, data, reply);
+            return transactLocked(code, data, reply);
+        }
+
+        private synchronized boolean transactLocked(int code, Parcel data, Parcel reply) {
             if (closed || Binder.getCallingUid() != uid || data.dataSize() > 4096) return false;
             try {
                 data.enforceInterface(RuntimeProtocol.BRIDGE);
@@ -576,8 +582,10 @@ public final class SystemBootstrap extends Binder {
                             BiometricUserResolver.credentialOwner(windows.context(), requestedUser);
                             handler.post(() -> ensurePeer(requestedUser, backend)); break;
                         case RuntimeProtocol.CAPTURE:
+                            IBinder captureToken = data.readStrongBinder();
+                            long captureGeneration = data.readLong();
                             SystemWindowAccess.Window captured;
-                            try { captured = requireTarget(data.readStrongBinder(), data.readLong()); }
+                            try { captured = requireTarget(captureToken, captureGeneration); }
                             catch (SecurityException | IllegalStateException changed) {
                                 android.util.Log.w("FingerprintPay", "FP320-CAP-TARGET_REJECTED");
                                 throw changed;
@@ -585,13 +593,18 @@ public final class SystemBootstrap extends Binder {
                             int format = data.readInt();
                             if (format < 0 || format > 1 || format == 0 && ViewDebugChannel.supportedFormat() != ViewDebugChannel.Format.ENCODED)
                                 throw new SecurityException("Unsupported capture format");
-                            long captureRevision = events.revision();
+                            WindowEvents captureEvents = events;
+                            if (captureEvents == null) throw new IllegalStateException("Window observation stopped");
+                            long captureRevision = captureEvents.revision();
+                            ViewDebugChannel.CaptureWindow currentWindow = () -> events == captureEvents && !captureEvents.isClosed()
+                                    && captureEvents.revision() == captureRevision && targetRevision == captureGeneration;
                             try (ParcelFileDescriptor destination = ParcelFileDescriptor.CREATOR.createFromParcel(data)) {
                                 complete(data);
                                 long identity = Binder.clearCallingIdentity();
                                 try {
-                                    int size = windows.capture(captured, allowed(), channel, ViewDebugChannel.Format.values()[format], destination);
-                                    if (events.revision() != captureRevision) {
+                                    int size = windows.capture(captured, allowed(), channel,
+                                            ViewDebugChannel.Format.values()[format], destination, currentWindow);
+                                    if (!currentWindow.isCurrent()) {
                                         android.util.Log.w("FingerprintPay", "FP320-CAP-REVISION_CHANGED app=" + captured.packageName);
                                         throw new IllegalStateException("Window changed during capture");
                                     }
@@ -698,6 +711,67 @@ public final class SystemBootstrap extends Binder {
                 }
                 if (reply != null) reply.writeException(new IllegalStateException("System runtime request rejected"));
                 return true;
+            }
+        }
+
+        private boolean captureWeChat(int code, Parcel data, Parcel reply) {
+            boolean nativePath = code == RuntimeProtocol.WECHAT_NATIVE_CAPTURE;
+            ParcelFileDescriptor destination = null;
+            try {
+                if (Binder.getCallingUid() != uid || data.dataSize() > 4096) return false;
+                data.enforceInterface(RuntimeProtocol.BRIDGE);
+                IBinder token = data.readStrongBinder();
+                long generation = data.readLong();
+                SystemWindowAccess.Window window;
+                WindowEvents observed;
+                long revision;
+                Set<String> packages;
+                int format = -1;
+                synchronized (this) {
+                    if (closed || Binder.getCallingPid() != pid || backend != RuntimeProtocol.ZYGISK)
+                        throw new SecurityException("Parallel capture peer unavailable");
+                    window = requireTarget(token, generation);
+                    if (window.displayId != 0 || !WeChatParallelCapture.supports(windows.context(), window.packageName,
+                            window.activity, window.uid)) throw new SecurityException("Parallel capture target unavailable");
+                    observed = events;
+                    if (observed == null || observed.isClosed()) throw new IllegalStateException("Observation stopped");
+                    revision = observed.revision();
+                    packages = allowed();
+                    if (nativePath) {
+                        format = data.readInt();
+                        if (format < 0 || format > 1 || format == 0 && ViewDebugChannel.supportedFormat() != ViewDebugChannel.Format.ENCODED)
+                            throw new SecurityException("Unsupported capture format");
+                        destination = ParcelFileDescriptor.CREATOR.createFromParcel(data);
+                    }
+                    complete(data);
+                }
+                // Both host requests may wait independently. Revalidate the shared state before replying.
+                ViewDebugChannel.CaptureWindow current = () -> events == observed && !observed.isClosed()
+                        && observed.revision() == revision && targetRevision == generation;
+                int size = 0;
+                android.os.Bundle structure = null;
+                if (nativePath) {
+                    long identity = Binder.clearCallingIdentity();
+                    try {
+                        size = windows.capture(window, packages, channel, ViewDebugChannel.Format.values()[format],
+                                destination, current);
+                    } finally { Binder.restoreCallingIdentity(identity); }
+                } else {
+                    structure = WeChatAutofill.capture(windows, window);
+                }
+                synchronized (this) {
+                    if (closed || !current.isCurrent() || requireTarget(token, generation) != window)
+                        throw new IllegalStateException("Window changed during parallel capture");
+                }
+                reply.writeNoException();
+                if (nativePath) reply.writeInt(size);
+                else reply.writeBundle(structure);
+                return true;
+            } catch (Exception unavailable) {
+                if (reply != null) reply.writeException(new IllegalStateException("Parallel capture unavailable"));
+                return true;
+            } finally {
+                if (destination != null) try { destination.close(); } catch (java.io.IOException ignored) { }
             }
         }
 

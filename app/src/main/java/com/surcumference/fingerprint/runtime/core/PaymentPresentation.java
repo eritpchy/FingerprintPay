@@ -9,6 +9,11 @@ public final class PaymentPresentation {
     private final Set<String> nodes = new HashSet<>(), hidden = new HashSet<>(), visible = new HashSet<>();
     private final Set<String> titles = new HashSet<>();
 
+    public PaymentPresentation(Set<String> visibleControls) {
+        nodes.addAll(visibleControls);
+        visible.addAll(visibleControls);
+    }
+
     public PaymentPresentation(ViewTree tree) {
         int[] state = new int[tree.nodes.size()];
         for (int i = 0; i < state.length; i++) {

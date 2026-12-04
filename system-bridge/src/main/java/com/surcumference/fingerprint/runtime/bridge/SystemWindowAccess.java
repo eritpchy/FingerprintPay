@@ -118,7 +118,7 @@ public final class SystemWindowAccess {
                 if (component instanceof android.content.ComponentName) activity = ((android.content.ComponentName) component).getClassName();
             } catch (NoSuchFieldException legacy) { }
             if (activity.length() > 256) return null;
-            if (JdWindow.verification(attrs.packageName, activity) && !JdWindow.paymentContext(record, task, uid)) return null;
+            if (JdWindow.verification(attrs.packageName, activity) && !JdWindow.paymentContext(record, state, task, uid)) return null;
             boolean fullScreen;
             try { fullScreen = ((Number) Reflection.call(task, "getWindowingMode")).intValue() == 1; }
             catch (NoSuchMethodException legacy) {
@@ -324,14 +324,29 @@ public final class SystemWindowAccess {
 
     public Context context() { return context; }
 
+    IBinder focusedActivityToken(Window expected) throws ReflectiveOperationException {
+        synchronized (lock) {
+            Object state = focusedStateLocked();
+            if (state == null || ownerUid(state) != expected.uid) return null;
+            IInterface client = (IInterface) Reflection.field(state, "mClient");
+            if (client == null || !expected.token.equals(client.asBinder())) return null;
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                Object activity = Reflection.field(state, "mActivityRecord");
+                return activity == null ? null : (IBinder) Reflection.field(activity, "token");
+            }
+            Object windowToken = Reflection.field(state, "mAppToken");
+            return windowToken == null ? null : (IBinder) Reflection.field(windowToken, "token");
+        }
+    }
+
     public int capture(Window target, Set<String> enabled, ViewDebugChannel channel, ViewDebugChannel.Format format,
-                       ParcelFileDescriptor destination)
+                       ParcelFileDescriptor destination, ViewDebugChannel.CaptureWindow window)
             throws Exception {
         if (target == null || !target.sameTarget(focused(enabled))) {
             android.util.Log.w("FingerprintPay", "FP320-CAP-FOCUS_BEFORE");
             throw new IllegalStateException("Window changed");
         }
-        int bytes = channel.transfer(target.client, format, destination);
+        int bytes = channel.transfer(target.client, format, destination, window);
         if (!target.sameTarget(focused(enabled))) {
             android.util.Log.w("FingerprintPay", "FP320-CAP-FOCUS_AFTER app=" + target.packageName);
             throw new IllegalStateException("Window changed during capture");

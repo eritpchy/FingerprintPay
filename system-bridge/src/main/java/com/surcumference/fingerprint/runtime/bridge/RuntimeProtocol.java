@@ -13,6 +13,7 @@ public final class RuntimeProtocol {
     public static final int HELLO = 1, STATUS = 2, AUTHENTICATE = 3, CANCEL_AUTH = 4,
             CAPTURE = 5, PROTECT = 6, TAP = 7, RELEASE = 8, ENABLED = 9, BEGIN_INPUT = 10, CONNECT_USER = 11, END_EPISODE = 12, CHARACTER = 13, CONFIRM = 14, LEGACY_PROMPT = 15;
     public static final int STARTING = 0, ACTIVE = 1, CONFLICT = 2, UNSUPPORTED = 3, FAILED = 4;
+    public static final int WECHAT_AUTOFILL = 16, WECHAT_NATIVE_CAPTURE = 17;
     public static final String APK = "com.surcumference.fingerprintpay";
     public static final String SERVICE = "com.surcumference.fingerprint.runtime.worker.RuntimeService";
     public static final String REGISTER = "com.surcumference.fingerprint.runtime.REGISTER";
