@@ -327,9 +327,13 @@ public final class SystemWindowAccess {
     public int capture(Window target, Set<String> enabled, ViewDebugChannel channel, ViewDebugChannel.Format format,
                        ParcelFileDescriptor destination)
             throws Exception {
-        if (target == null || !target.sameTarget(focused(enabled))) throw new IllegalStateException("Window changed");
+        if (target == null || !target.sameTarget(focused(enabled))) {
+            android.util.Log.w("FingerprintPay", "FP320-CAP-FOCUS_BEFORE");
+            throw new IllegalStateException("Window changed");
+        }
         int bytes = channel.transfer(target.client, format, destination);
         if (!target.sameTarget(focused(enabled))) {
+            android.util.Log.w("FingerprintPay", "FP320-CAP-FOCUS_AFTER app=" + target.packageName);
             throw new IllegalStateException("Window changed during capture");
         }
         return bytes;

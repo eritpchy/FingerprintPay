@@ -139,6 +139,7 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
             call(peer, RuntimeProtocol.HELLO, data -> { data.writeLong(challenge); data.writeInt(enabled); }, reply -> { });
             disconnected(remote);
             remote = peer; death = nextDeath; systemPid = pid; setState(RuntimeProtocol.STARTING, null);
+            android.util.Log.i("FingerprintPay", "FP320-BRIDGE-CONNECTED backend=" + owner.backend);
             connectionChanged.run();
         } catch (Exception unavailable) {
             try { peer.unlinkToDeath(nextDeath, 0); } catch (RuntimeException ignored) { }
@@ -218,11 +219,16 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
         call(RuntimeProtocol.CONNECT_USER, data -> data.writeInt(user));
     }
 
-    public void capture(Target expected, int format, ParcelFileDescriptor output) throws Exception {
+    public int capture(Target expected, int format, ParcelFileDescriptor output) throws Exception {
+        int[] size = new int[1];
         call(RuntimeProtocol.CAPTURE, data -> {
             data.writeStrongBinder(expected.token); data.writeLong(expected.identity.generation); data.writeInt(format);
             output.writeToParcel(data, 0);
-        }, reply -> { int size = reply.readInt(); if (size < 1 || size > 4194304) throw new IllegalStateException("Invalid capture size"); });
+        }, reply -> {
+            size[0] = reply.readInt();
+            if (size[0] < 1 || size[0] > 4194304) throw new IllegalStateException("Invalid capture size");
+        });
+        return size[0];
     }
     public void protect(Target expected, Rect keyboard, long until, int volume, long version) throws Exception {
         if (lease != null) throw new IllegalStateException("Input lease already exists");
@@ -293,6 +299,8 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
                 handler.post(() -> {
                     if (attempt != this) return;
                     attempt = null;
+                    android.util.Log.i("FingerprintPay", "FP320-AUTH-RESULT success=" + success
+                            + " available=" + enrollmentAvailable + " platformCode=" + error);
                     if (success && enrollmentAvailable) callback.success(cipher);
                     else if (error == 5 || error == 10 || error == 13) callback.canceled(); else callback.failed();
                 });
@@ -322,6 +330,7 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
 
     private void disconnected(IBinder expected) {
         if (expected == null || !expected.equals(remote)) return;
+        android.util.Log.w("FingerprintPay", "FP320-BRIDGE-LOST backend=" + owner.backend);
         IBinder previous = remote; remote = null; systemPid = -1; enrollmentAvailable = false; setState(RuntimeProtocol.FAILED, "FP-BRIDGE-LOST");
         lease = null; target = null; lastWindow = null;
         Attempt current = attempt; attempt = null;

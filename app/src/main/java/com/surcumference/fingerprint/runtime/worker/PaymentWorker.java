@@ -5,6 +5,7 @@ import android.graphics.Rect;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.SystemClock;
+import android.util.Log;
 import android.view.KeyEvent;
 import com.surcumference.fingerprint.runtime.core.*;
 import com.surcumference.fingerprint.runtime.storage.*;
@@ -37,6 +38,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
     private long inputStartedAt = -1, inputMillis;
     private long authorizationAt, preparationMillis, authorizationMillis, captureMillis, dispatchMillis, firstKeyMillis;
     private String authorizationStage = "idle";
+    private String lastWindowOutcome;
     private android.widget.Toast notice;
     private int notices;
     private final Runnable step = this::inputStep;
@@ -49,7 +51,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         PaymentSnapshot snapshot;
         JSONObject record;
         Cipher cipher;
-        boolean attempted, noticeShown;
+        boolean attempted, noticeShown, authenticationStarted, resultLogged;
         Set<String> controls;
         boolean ended;
         int probeFailures;
@@ -79,14 +81,21 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
 
     void windowChanged(WorkerBridge.Target target) {
         if (closed) return;
+        boolean accepted = target != null && NativePaymentAdapter.acceptsWindow(target.identity.packageName, target.activity);
+        String outcome = target == null ? "NO_TARGET" : enrollment ? "ENROLLING" : accepted ? "MATCH" : "ACTIVITY_UNSUPPORTED";
+        String detail = "FP320-WINDOW-" + outcome + (target == null ? "" : " app=" + target.identity.packageName);
+        if (!detail.equals(lastWindowOutcome)) {
+            lastWindowOutcome = detail;
+            Log.i("FingerprintPay", detail);
+        }
         if (target == null || active == null || !active.target.identity.sameWindow(target.identity)) cancelNotice();
-        if (target == null || enrollment || !NativePaymentAdapter.acceptsWindow(target.identity.packageName, target.activity)
+        if (!accepted || enrollment
                 || active != null && !active.target.token.equals(target.token)) {
             watchTarget = null; sampling = false; handler.removeCallbacks(watch);
             invalidate(PaymentSessionEngine.Reason.WINDOW_CHANGED);
             episodes.clear(); active = null;
         }
-        if (target == null || enrollment || !NativePaymentAdapter.acceptsWindow(target.identity.packageName, target.activity)) {
+        if (!accepted || enrollment) {
             observation.windowChanged(null); return;
         }
         if (watchTarget != null) watchTarget = target;
@@ -118,7 +127,8 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             scheduleWatch();
         } catch (Exception failure) {
             if (active == null || ++active.probeFailures >= 3) {
-                android.util.Log.w("FingerprintPay", "Payment observation unavailable", failure);
+                Log.w("FingerprintPay", "FP320-WATCH-FAILED app=" + target.identity.packageName
+                        + " error=" + failure.getClass().getSimpleName());
                 invalidate(PaymentSessionEngine.Reason.INVALID_SNAPSHOT);
                 watchTarget = null; handler.removeCallbacks(watch);
             } else scheduleWatch();
@@ -218,7 +228,10 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         active = episode; episode.snapshot = snapshot;
         if (episode.controls == null) episode.controls = snapshots.controls(snapshot.container);
         watchTarget = target;
-        if (snapshot.credentialVersion > 0 && !bridge.inputAvailable()) { sampling = false; scheduleWatch(); return false; }
+        if (snapshot.credentialVersion > 0 && !bridge.inputAvailable()) {
+            Log.w("FingerprintPay", "FP320-INPUT-UNAVAILABLE app=" + target.identity.packageName);
+            sampling = false; scheduleWatch(); return false;
+        }
         PaymentSessionEngine.Authentication authentication = episode.engine.observe(snapshot, SystemClock.elapsedRealtime());
         if (episode.engine.state() == PaymentSessionEngine.State.CREDENTIAL_REQUIRED && !episode.noticeShown) {
             snapshots.confirmPresentation();
@@ -261,6 +274,12 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
 
     private void authenticate(Episode episode, PaymentSessionEngine.Authentication authentication) {
         if (closed || enrollment || active != episode || episode.engine.state() != PaymentSessionEngine.State.AUTHENTICATING) return;
+        authorizationStage = "prepare";
+        episode.authenticationStarted = true;
+        episode.resultLogged = false;
+        dispatchedKeys = 0;
+        inputStartedAt = -1; inputMillis = 0;
+        authorizationMillis = captureMillis = dispatchMillis = firstKeyMillis = 0;
         try {
             JSONObject options = settings.read(authentication.window.packageName).getJSONObject("settings");
             episode.record = credentials.forPayment(context, authentication.window.packageName, authentication.window.uid);
@@ -291,18 +310,21 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             bridge.protect(episode.target, keyboard, authentication.deadline, volume, authentication.credentialVersion);
             handler.postDelayed(expiry, Math.max(0, authentication.deadline - SystemClock.elapsedRealtime()));
             authenticationOwned = true;
-            dispatchedKeys = 0;
-            inputStartedAt = -1; inputMillis = 0;
-            authorizationMillis = captureMillis = dispatchMillis = firstKeyMillis = 0;
             preparationMillis = SystemClock.elapsedRealtime() - (authentication.deadline - PaymentSessionEngine.AUTH_TIMEOUT_MS);
             authorizationStage = "authenticating";
+            Log.i("FingerprintPay", "FP320-AUTH-REQUEST app=" + authentication.window.packageName
+                    + " presentation=" + presentation + " prepareMs=" + preparationMillis);
             bridge.authenticate(episode.cipher, protection, "验证支付密码", presentation, new EnrollmentSession.Authentication.Callback() {
                 public void success(Cipher cipher) { authenticationOwned = false; authorized(episode, authentication, cipher); }
                 public void failed() { authenticationOwned = false; if (active == episode) invalidate(PaymentSessionEngine.Reason.AUTH_FAILED); }
                 public void canceled() { authenticationOwned = false; if (active == episode) invalidate(PaymentSessionEngine.Reason.USER_CANCEL); }
             });
             episode.attempted = true;
-        } catch (Exception failure) { invalidate(PaymentSessionEngine.Reason.AUTH_FAILED); }
+        } catch (Exception failure) {
+            Log.w("FingerprintPay", "FP320-AUTH-START_FAILED stage=" + authorizationStage
+                    + " error=" + failure.getClass().getSimpleName());
+            invalidate(PaymentSessionEngine.Reason.AUTH_FAILED);
+        }
     }
 
     private void authorized(Episode episode, PaymentSessionEngine.Authentication authentication, Cipher cipher) {
@@ -357,7 +379,11 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
                 authorizationMillis = SystemClock.elapsedRealtime() - authorizationAt;
                 authorizationStage = "input"; handler.post(step);
             } else release();
-        } catch (Exception failure) { invalidate(PaymentSessionEngine.Reason.INPUT_FAILED); }
+        } catch (Exception failure) {
+            Log.w("FingerprintPay", "FP320-POSTAUTH-FAILED stage=" + authorizationStage
+                    + " error=" + failure.getClass().getSimpleName());
+            invalidate(PaymentSessionEngine.Reason.INPUT_FAILED);
+        }
         finally { if (password != null) Arrays.fill(password, '\0'); episode.cipher = null; episode.record = null; }
     }
     private void inputStep() { if (input != null && input.step()) handler.postDelayed(step, input.delayMillis()); }
@@ -380,6 +406,18 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
     private void release() {
         input = null;
         if (inputStartedAt >= 0) { inputMillis = SystemClock.elapsedRealtime() - inputStartedAt; inputStartedAt = -1; }
+        if (active != null && active.authenticationStarted && !active.resultLogged) {
+            PaymentSessionEngine.State state = active.engine.state();
+            if (state == PaymentSessionEngine.State.COMPLETE || state == PaymentSessionEngine.State.INVALIDATED
+                    || state == PaymentSessionEngine.State.CANCELLED || state == PaymentSessionEngine.State.FAILED) {
+                active.resultLogged = true;
+                Log.i("FingerprintPay", "FP320-SESSION-" + state + " app=" + active.target.identity.packageName
+                        + " stage=" + authorizationStage + " reason=" + active.engine.reason()
+                        + " inputStarted=" + (dispatchedKeys > 0) + " inputMs=" + inputMillis
+                        + " authToInputMs=" + authorizationMillis + " firstKeyMs=" + firstKeyMillis
+                        + " dispatchMs=" + dispatchMillis + " recaptureMs=" + captureMillis);
+            }
+        }
         handler.removeCallbacks(step); handler.removeCallbacks(expiry); bridge.release();
         if (active != null) { active.cipher = null; active.record = null; }
         scheduleWatch();

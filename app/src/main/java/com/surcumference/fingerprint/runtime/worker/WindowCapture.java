@@ -1,6 +1,8 @@
 package com.surcumference.fingerprint.runtime.worker;
 
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
+import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.util.Arrays;
@@ -8,6 +10,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 final class WindowCapture implements AutoCloseable {
     private final WorkerBridge bridge;
@@ -17,8 +20,12 @@ final class WindowCapture implements AutoCloseable {
             });
     WindowCapture(WorkerBridge bridge) { this.bridge = bridge; }
     byte[] read(WorkerBridge.Target target, int format) throws Exception {
+        long started = SystemClock.elapsedRealtime();
         ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
         Future<byte[]> pending = null;
+        AtomicInteger received = new AtomicInteger();
+        int expected = -1;
+        String phase = "QUEUE";
         try {
             pending = reader.submit(() -> {
                 byte[] block = new byte[16384];
@@ -32,13 +39,29 @@ final class WindowCapture implements AutoCloseable {
                         if (Thread.currentThread().isInterrupted() || bytes.size() + count > 4194304)
                             throw new java.io.IOException("Capture exceeds limit");
                         bytes.write(block, 0, count);
+                        received.set(bytes.size());
                     }
                     return bytes.toByteArray();
                 } finally { Arrays.fill(block, (byte) 0); bytes.wipe(); }
             });
-            bridge.capture(target, format, pipe[1]);
+            phase = "BRIDGE";
+            expected = bridge.capture(target, format, pipe[1]);
+            phase = "DRAIN";
             pipe[1].close();
-            return pending.get(1, TimeUnit.SECONDS);
+            byte[] payload = pending.get(1, TimeUnit.SECONDS);
+            if (payload.length != expected) {
+                Arrays.fill(payload, (byte) 0);
+                phase = "SIZE_MISMATCH";
+                throw new java.io.IOException("Capture size mismatch");
+            }
+            return payload;
+        } catch (Exception error) {
+            Log.w("FingerprintPay", "FP320-WORKER-CAP-" + phase + " app=" + target.identity.packageName
+                    + " format=" + (format == 1 ? "TEXT" : "ENCODED")
+                    + " elapsedMs=" + (SystemClock.elapsedRealtime() - started)
+                    + " receivedBytes=" + received.get() + " expectedBytes=" + expected
+                    + " error=" + error.getClass().getSimpleName());
+            throw error;
         } finally {
             for (ParcelFileDescriptor fd : pipe) try { fd.close(); } catch (java.io.IOException ignored) { }
             if (pending != null && !pending.isDone()) pending.cancel(true);

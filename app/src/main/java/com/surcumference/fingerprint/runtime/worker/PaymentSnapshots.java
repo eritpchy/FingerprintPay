@@ -1,7 +1,9 @@
 package com.surcumference.fingerprint.runtime.worker;
 
 import android.content.Context;
+import android.os.IBinder;
 import android.os.SystemClock;
+import android.util.Log;
 import com.surcumference.fingerprint.runtime.bridge.ViewDebugChannel;
 import com.surcumference.fingerprint.runtime.core.*;
 import java.io.IOException;
@@ -19,7 +21,10 @@ final class PaymentSnapshots implements AutoCloseable {
     private String failure = "none";
     private long duration, captureMillis, parseMillis;
     private long probeMillis, binaryMillis, selectorMillis;
-    private int keyCount;
+    private int keyCount, captureBytes;
+    private IBinder reportedWindow;
+    private String reportedCode;
+    private long reportedAt;
     private String lastInput;
     private long inputRevision;
     private long appVersion;
@@ -29,7 +34,8 @@ final class PaymentSnapshots implements AutoCloseable {
     private Set<String> inputs = Collections.emptySet(), selectors = Collections.emptySet();
     org.json.JSONObject status() throws org.json.JSONException {
         return new org.json.JSONObject().put("stage", stage).put("input", inputState).put("keys", keyCount)
-                .put("failure", failure).put("durationMs", duration).put("captureMs", captureMillis).put("parseMs", parseMillis).put("watchProbeMs", probeMillis)
+                .put("failure", failure).put("durationMs", duration).put("captureMs", captureMillis).put("captureBytes", captureBytes)
+                .put("parseMs", parseMillis).put("watchProbeMs", probeMillis)
                 .put("watchBinaryMs", binaryMillis).put("selectorReadMs", selectorMillis);
     }
     private final NativePaymentAdapter adapter = new NativePaymentAdapter();
@@ -70,8 +76,16 @@ final class PaymentSnapshots implements AutoCloseable {
             int format = jdTextSnapshot(target) ? 1 : target.format;
             encoded = capture.read(target, format);
             long snapshotAt = captureTimestamp(format, started);
-            ViewTree tree = format == 0 ? EncodedViewDecoder.decode(encoded)
-                    : TextViewDecoder.decode(encoded, target.frame.left, target.frame.top);
+            ViewTree tree;
+            try {
+                tree = format == 0 ? EncodedViewDecoder.decode(encoded)
+                        : TextViewDecoder.decode(encoded, target.frame.left, target.frame.top);
+            } catch (IOException error) {
+                if (format == 1) Log.w("FingerprintPay", "FP320-WATCH-" + textFailure(encoded)
+                        + " app=" + target.identity.packageName + " captureBytes=" + encoded.length
+                        + " elapsedMs=" + (SystemClock.elapsedRealtime() - started));
+                throw error;
+            }
             PaymentPresentation current = new PaymentPresentation(tree);
             binaryMillis = SystemClock.elapsedRealtime() - started;
             PaymentAdapter.Candidate candidate = adapter.recognize(target.identity.packageName, appVersion,
@@ -113,7 +127,7 @@ final class PaymentSnapshots implements AutoCloseable {
     PaymentSnapshot read(WorkerBridge.Target target, long appVersion, long credentialVersion, boolean confirming) throws Exception {
         this.appVersion = appVersion;
         long started = SystemClock.elapsedRealtime(); stage = "capture"; keyCount = 0; inputState = "UNKNOWN";
-        failure = "none"; captureMillis = parseMillis = 0;
+        failure = "none"; captureMillis = parseMillis = 0; captureBytes = 0;
         long snapshotAt = started;
         byte[] encoded = null, text = null;
         try {
@@ -121,21 +135,25 @@ final class PaymentSnapshots implements AutoCloseable {
             boolean accessibility = accessibilityWindow != null && accessibilityWindow.sameWindow(target.identity);
             int format = !accessibility && (jdTextSnapshot(target)
                     || credentialVersion != 0 && textWindow != null && textWindow.sameWindow(target.identity)) ? 1 : target.format;
-            long capturing = SystemClock.elapsedRealtime();
-            encoded = capture.read(target, format);
+            encoded = captureTimed(target, format);
             snapshotAt = captureTimestamp(format, started);
-            captureMillis += SystemClock.elapsedRealtime() - capturing;
-            TextViewDecoder.Snapshot exported = format == 1 ? TextViewDecoder.inspect(encoded, target.frame.left, target.frame.top) : null;
             if (format == 1) text = encoded;
             stage = "decode";
+            TextViewDecoder.Snapshot exported = format == 1 ? TextViewDecoder.inspect(encoded, target.frame.left, target.frame.top) : null;
             ViewTree tree = exported == null ? EncodedViewDecoder.decode(encoded) : exported.tree;
             presentation = new PaymentPresentation(tree);
             stage = "recognize";
             PaymentAdapter.Candidate candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity,
                     tree, exported != null && jdTextSnapshot(target)
                             ? exported.labels : Collections.emptyMap());
-            if (candidate == null) return null;
-            if (credentialVersion == 0) return missing(target, candidate, snapshotAt);
+            if (candidate == null) {
+                report(target, "NO_MATCH", started, null);
+                return null;
+            }
+            if (credentialVersion == 0) {
+                report(target, "NO_CREDENTIAL", started, null);
+                return missing(target, candidate, snapshotAt);
+            }
             if ((!candidate.stableIds || candidate.editable != null) && text == null) {
                 if (accessibility) {
                     stage = "accessibility";
@@ -146,18 +164,22 @@ final class PaymentSnapshots implements AutoCloseable {
                     stage = "text-capture";
                     textWindow = target.identity;
                     snapshotAt = SystemClock.elapsedRealtime();
-                    text = capture.read(target, 1);
-                    captureMillis += SystemClock.elapsedRealtime() - snapshotAt;
+                    text = captureTimed(target, 1);
                     snapshotAt = captureTimestamp(1, snapshotAt);
+                    stage = "text-decode";
                     try {
                         exported = TextViewDecoder.inspect(text, target.frame.left, target.frame.top);
                         tree = exported.tree;
                         presentation = new PaymentPresentation(tree);
                         candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity, tree, Collections.emptyMap());
-                        if (candidate == null) return null;
+                        if (candidate == null) {
+                            report(target, "NO_MATCH", started, null);
+                            return null;
+                        }
                     } catch (IOException incomplete) {
                         if (!"com.unionpay".equals(target.identity.packageName) || target.identity.userId != 0
                                 || format != 0 || !"Invalid exported view snapshot".equals(incomplete.getMessage())) throw incomplete;
+                        report(target, textFailure(text), started, incomplete);
                         Arrays.fill(text, (byte) 0); text = null; textWindow = null;
                         accessibilityWindow = target.identity;
                         stage = "accessibility";
@@ -172,16 +194,20 @@ final class PaymentSnapshots implements AutoCloseable {
                 candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity, tree,
                         exported.labels);
             }
-            if (candidate == null || !candidate.mapped()) return null;
+            if (candidate == null || !candidate.mapped()) {
+                report(target, "INPUT_UNMAPPED", started, null);
+                return null;
+            }
             keyCount = candidate.keys.size(); stage = "input-state";
-            return snapshot(target, candidate, tree, text, snapshotAt, credentialVersion, confirming, exported);
+            PaymentSnapshot snapshot = snapshot(target, candidate, tree, text, snapshotAt, credentialVersion, confirming, exported);
+            report(target, snapshot == null || snapshot.input == PaymentSnapshot.InputState.UNKNOWN
+                    ? "INPUT_UNKNOWN" : "READY", started, null);
+            return snapshot;
         } catch (Exception error) {
+            boolean decodingText = text != null && ("decode".equals(stage) || "text-decode".equals(stage));
+            report(target, decodingText ? textFailure(text) : "ERROR", started, error);
             StackTraceElement[] trace = error.getStackTrace();
             failure = error.getClass().getSimpleName();
-            if (error instanceof java.io.IOException && error.getMessage() != null) {
-                String message = error.getMessage().replaceAll("[^A-Za-z0-9 ,:()_-]", "?");
-                failure += ":" + message.substring(0, Math.min(80, message.length()));
-            }
             for (int i = 0; i < Math.min(2, trace.length); i++)
                 failure += ":" + trace[i].getClassName() + "." + trace[i].getMethodName() + ":" + trace[i].getLineNumber();
             throw error;
@@ -191,6 +217,39 @@ final class PaymentSnapshots implements AutoCloseable {
             if (encoded != null) Arrays.fill(encoded, (byte) 0);
             if (text != null && text != encoded) Arrays.fill(text, (byte) 0);
         }
+    }
+
+    private byte[] captureTimed(WorkerBridge.Target target, int format) throws Exception {
+        long since = SystemClock.elapsedRealtime();
+        try {
+            byte[] bytes = capture.read(target, format);
+            captureBytes += bytes.length;
+            return bytes;
+        }
+        finally { captureMillis += SystemClock.elapsedRealtime() - since; }
+    }
+
+    private static String textFailure(byte[] text) {
+        int lineEnd = text.length - 1;
+        if (lineEnd < 5 || text[lineEnd] != '\n') return "TEXT_INCOMPLETE";
+        if (text[lineEnd - 1] == '\r') lineEnd--;
+        return lineEnd >= 5 && text[lineEnd - 5] == 'D' && text[lineEnd - 4] == 'O'
+                && text[lineEnd - 3] == 'N' && text[lineEnd - 2] == 'E' && text[lineEnd - 1] == '.'
+                && (lineEnd == 5 || text[lineEnd - 6] == '\n') ? "TEXT_INVALID" : "TEXT_INCOMPLETE";
+    }
+
+    private void report(WorkerBridge.Target target, String code, long started, Exception error) {
+        long now = SystemClock.elapsedRealtime();
+        String outcome = code + ":" + stage;
+        if (target.token.equals(reportedWindow) && outcome.equals(reportedCode)
+                && (error == null || now - reportedAt < 5000)) return;
+        reportedWindow = target.token;
+        reportedCode = outcome;
+        reportedAt = now;
+        String detail = "FP320-SNAP-" + code + " app=" + target.identity.packageName + " stage=" + stage
+                + " elapsedMs=" + (now - started) + " captureMs=" + captureMillis + " captureBytes=" + captureBytes;
+        if (error == null) Log.i("FingerprintPay", detail);
+        else Log.w("FingerprintPay", detail + " error=" + error.getClass().getSimpleName());
     }
     private Map<String, Character> accessibilityLabels(WorkerBridge.Target target, ViewTree tree) throws IOException {
         Map<String, Character> labels = UnionPayAccessibility.labels(context, tree);

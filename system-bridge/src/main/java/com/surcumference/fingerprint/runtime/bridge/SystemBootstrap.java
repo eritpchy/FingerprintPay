@@ -576,7 +576,12 @@ public final class SystemBootstrap extends Binder {
                             BiometricUserResolver.credentialOwner(windows.context(), requestedUser);
                             handler.post(() -> ensurePeer(requestedUser, backend)); break;
                         case RuntimeProtocol.CAPTURE:
-                            SystemWindowAccess.Window captured = requireTarget(data.readStrongBinder(), data.readLong());
+                            SystemWindowAccess.Window captured;
+                            try { captured = requireTarget(data.readStrongBinder(), data.readLong()); }
+                            catch (SecurityException | IllegalStateException changed) {
+                                android.util.Log.w("FingerprintPay", "FP320-CAP-TARGET_REJECTED");
+                                throw changed;
+                            }
                             int format = data.readInt();
                             if (format < 0 || format > 1 || format == 0 && ViewDebugChannel.supportedFormat() != ViewDebugChannel.Format.ENCODED)
                                 throw new SecurityException("Unsupported capture format");
@@ -586,7 +591,10 @@ public final class SystemBootstrap extends Binder {
                                 long identity = Binder.clearCallingIdentity();
                                 try {
                                     int size = windows.capture(captured, allowed(), channel, ViewDebugChannel.Format.values()[format], destination);
-                                    if (events.revision() != captureRevision) throw new IllegalStateException("Window changed during capture");
+                                    if (events.revision() != captureRevision) {
+                                        android.util.Log.w("FingerprintPay", "FP320-CAP-REVISION_CHANGED app=" + captured.packageName);
+                                        throw new IllegalStateException("Window changed during capture");
+                                    }
                                     reply.writeNoException(); reply.writeInt(size); return true;
                                 } finally { Binder.restoreCallingIdentity(identity); }
                             }

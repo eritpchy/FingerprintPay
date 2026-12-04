@@ -77,8 +77,7 @@ public final class InputController implements AutoCloseable {
             }
             long dispatchedAt = port.now();
             boolean delivered = port.dispatch(permit);
-            engine.inputResult(delivered);
-            if (!delivered) { close(); return false; }
+            if (!engine.inputResult(delivered, port.now())) { close(); return false; }
             // View can defer clearing pressed state after UP; reusing that key too soon can lose its next click.
             if (!key.editable()) keyReadyAt.put(key.view, port.now() + 65 + random.nextInt(6));
             index++;

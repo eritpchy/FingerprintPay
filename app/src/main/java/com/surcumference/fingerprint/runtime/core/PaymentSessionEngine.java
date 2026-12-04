@@ -60,7 +60,7 @@ public final class PaymentSessionEngine {
     private int remaining;
     private boolean episodeOpen, awaitingDelivery, lengthKnown;
     private char[] password;
-    private long lastKeyAt = -1;
+    private long lastKeyAt = -1, lastDeliveryAt = -1;
 
     public synchronized State state() { return state; }
     public synchronized Reason reason() { return reason; }
@@ -138,7 +138,7 @@ public final class PaymentSessionEngine {
     public synchronized InputPermit nextKey(InputPlan plan, long now) {
         if (!clock(now) || state != State.INPUTTING || plan == null || plan != inputPlan
                 || pending != null || awaitingDelivery || remaining <= 0) return null;
-        if (now >= deadline || now - (lastKeyAt < 0 ? plan.capturedAt : lastKeyAt) > MAX_SNAPSHOT_AGE_MS) {
+        if (inputExpired(plan, now)) {
             invalidate(Reason.TIMEOUT); return null;
         }
         if (lastKeyAt >= 0 && now - lastKeyAt < plan.cadence.minimumMillis) return null;
@@ -148,7 +148,7 @@ public final class PaymentSessionEngine {
     public synchronized boolean consume(InputPermit permit, InputPlan plan, long now) {
         if (!clock(now) || state != State.INPUTTING || plan == null || plan != inputPlan
                 || permit == null || permit != pending) return false;
-        if (now >= deadline || now - (lastKeyAt < 0 ? plan.capturedAt : lastKeyAt) > MAX_SNAPSHOT_AGE_MS) {
+        if (inputExpired(plan, now)) {
             invalidate(Reason.TIMEOUT); return false;
         }
         pending = null; remaining--; awaitingDelivery = true; lastKeyAt = now;
@@ -181,13 +181,20 @@ public final class PaymentSessionEngine {
     }
 
     public synchronized void inputResult(boolean delivered) {
-        if (state != State.INPUTTING || !awaitingDelivery) return;
+        inputResult(delivered, lastNow);
+    }
+
+    synchronized boolean inputResult(boolean delivered, long now) {
+        if (state != State.INPUTTING || !awaitingDelivery || !clock(now)) return false;
         awaitingDelivery = false;
-        if (!delivered) { invalidate(Reason.INPUT_FAILED); return; }
+        if (!delivered) { invalidate(Reason.INPUT_FAILED); return false; }
+        if (now >= deadline) { invalidate(Reason.TIMEOUT); return false; }
+        lastDeliveryAt = now;
         if (remaining == 0 && pending == null) {
             if (inputPlan != null && inputPlan.confirmation != null) state = State.CONFIRMING;
             else { state = State.COMPLETE; clearAuthorization(); }
         }
+        return true;
     }
 
     public synchronized InputPermit confirmation(InputPlan plan, PaymentSnapshot current, long now) {
@@ -249,6 +256,11 @@ public final class PaymentSessionEngine {
         return true;
     }
 
+    private boolean inputExpired(InputPlan plan, long now) {
+        long validatedAt = lastDeliveryAt < 0 ? plan.capturedAt : lastDeliveryAt;
+        return now >= deadline || now - validatedAt > MAX_SNAPSHOT_AGE_MS;
+    }
+
     private boolean clock(long now) {
         if (now < 0 || now < lastNow) { invalidate(Reason.INVALID_SNAPSHOT); return false; }
         lastNow = now;
@@ -263,7 +275,7 @@ public final class PaymentSessionEngine {
         if (inputPlan != null) inputPlan.clear();
         inputPlan = null;
         authentication = null; pending = null; remaining = 0; deadline = 0;
-        awaitingDelivery = false; lengthKnown = false; lastKeyAt = -1;
+        awaitingDelivery = false; lengthKnown = false; lastKeyAt = -1; lastDeliveryAt = -1;
         if (password != null) Arrays.fill(password, '\0');
         password = null;
     }
