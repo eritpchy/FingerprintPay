@@ -39,6 +39,8 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
     private long authorizationAt, preparationMillis, authorizationMillis, captureMillis, dispatchMillis, firstKeyMillis;
     private String authorizationStage = "idle";
     private String lastWindowOutcome;
+    private WindowIdentity matchedWindow;
+    private long matchedAt;
     private android.widget.Toast notice;
     private int notices;
     private final Runnable step = this::inputStep;
@@ -48,6 +50,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
     private static final class Episode {
         final PaymentSessionEngine engine = new PaymentSessionEngine();
         final WorkerBridge.Target target;
+        final long firstSnapshotAt = SystemClock.elapsedRealtime();
         PaymentSnapshot snapshot;
         JSONObject record;
         Cipher cipher;
@@ -82,6 +85,11 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
     void windowChanged(WorkerBridge.Target target) {
         if (closed) return;
         boolean accepted = target != null && NativePaymentAdapter.acceptsWindow(target.identity.packageName, target.activity);
+        if (!accepted || enrollment) matchedWindow = null;
+        else if (!target.identity.sameWindow(matchedWindow)) {
+            matchedWindow = target.identity;
+            matchedAt = SystemClock.elapsedRealtime();
+        }
         String outcome = target == null ? "NO_TARGET" : enrollment ? "ENROLLING" : accepted ? "MATCH" : "ACTIVITY_UNSUPPORTED";
         String detail = "FP320-WINDOW-" + outcome + (target == null ? "" : " app=" + target.identity.packageName);
         if (!detail.equals(lastWindowOutcome)) {
@@ -310,10 +318,13 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             bridge.protect(episode.target, keyboard, authentication.deadline, volume, authentication.credentialVersion);
             handler.postDelayed(expiry, Math.max(0, authentication.deadline - SystemClock.elapsedRealtime()));
             authenticationOwned = true;
-            preparationMillis = SystemClock.elapsedRealtime() - (authentication.deadline - PaymentSessionEngine.AUTH_TIMEOUT_MS);
+            long requestedAt = SystemClock.elapsedRealtime();
+            preparationMillis = requestedAt - (authentication.deadline - PaymentSessionEngine.AUTH_TIMEOUT_MS);
             authorizationStage = "authenticating";
             Log.i("FingerprintPay", "FP320-AUTH-REQUEST app=" + authentication.window.packageName
-                    + " presentation=" + presentation + " prepareMs=" + preparationMillis);
+                    + " presentation=" + presentation + " prepareMs=" + preparationMillis
+                    + " matchToRequestMs=" + (authentication.window.sameWindow(matchedWindow) ? requestedAt - matchedAt : -1)
+                    + " firstSnapshotToRequestMs=" + (requestedAt - episode.firstSnapshotAt));
             bridge.authenticate(episode.cipher, protection, "验证支付密码", presentation, new EnrollmentSession.Authentication.Callback() {
                 public void success(Cipher cipher) { authenticationOwned = false; authorized(episode, authentication, cipher); }
                 public void failed() { authenticationOwned = false; if (active == episode) invalidate(PaymentSessionEngine.Reason.AUTH_FAILED); }

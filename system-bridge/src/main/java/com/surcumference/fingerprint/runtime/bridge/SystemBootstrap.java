@@ -53,7 +53,7 @@ public final class SystemBootstrap extends Binder {
     private final ViewDebugChannel channel = new ViewDebugChannel();
     private volatile SystemWindowAccess.Window target;
     private volatile long targetRevision = 1;
-    private volatile long processedRevision;
+    private volatile long processedCaptureRevision;
 
     public static void start(String backend) {
         if (android.os.Process.myUid() != 1000) throw new SecurityException("System process required");
@@ -292,9 +292,9 @@ public final class SystemBootstrap extends Binder {
                 }
             }
             if (dimmer != null) dimmer.windowChanged(next);
-            long revision = events.revision();
-            if (revision != processedRevision || previous == null && next != null || previous != null && !previous.sameTarget(next)) targetRevision++;
-            processedRevision = revision;
+            long revision = events.captureRevision();
+            if (revision != processedCaptureRevision || previous == null && next != null || previous != null && !previous.sameTarget(next)) targetRevision++;
+            processedCaptureRevision = revision;
             target = next;
             if (previous != null && !previous.sameTarget(next)) {
                 guard.cancel();
@@ -314,6 +314,20 @@ public final class SystemBootstrap extends Binder {
     private long windowRevision() {
         WindowEvents current = events;
         return current == null ? -1 : current.revision();
+    }
+
+    private ViewDebugChannel.CaptureWindow captureFence(WindowEvents watched, long revision, long generation) {
+        return new ViewDebugChannel.CaptureWindow() {
+            @Override public boolean isCurrent() {
+                return events == watched && !watched.isClosed()
+                        && watched.captureRevision() == revision && targetRevision == generation;
+            }
+
+            @Override public String invalidReason() {
+                if (events != watched || watched.isClosed()) return "OBSERVATION_STOPPED";
+                return watched.captureRevision() != revision ? watched.captureChange() : "TARGET_GENERATION";
+            }
+        };
     }
 
     private void refreshObservation() {
@@ -474,6 +488,7 @@ public final class SystemBootstrap extends Binder {
         Runnable leaseExpiry;
         final Runnable healthy, connectionTimeout;
         boolean windowDelivered;
+        long deliveredGeneration;
         SystemWindowAccess.Window lastWindow;
         Peer(int user, int backend) {
             this.user = user; this.backend = backend;
@@ -552,6 +567,7 @@ public final class SystemBootstrap extends Binder {
                             try {
                                 if (requestedLease != null) {
                                     if (leaseWindow == null || !guard.valid(requestedLease)) throw new SecurityException("Payment lease expired");
+                                    windows.requireUnobscured(leaseWindow);
                                     synchronized (attemptedWindows) {
                                         if (attemptedWindows.containsKey(leaseWindow.token) || attemptedWindows.size() >= 64)
                                             throw new SecurityException("Payment flow already attempted");
@@ -595,17 +611,17 @@ public final class SystemBootstrap extends Binder {
                                 throw new SecurityException("Unsupported capture format");
                             WindowEvents captureEvents = events;
                             if (captureEvents == null) throw new IllegalStateException("Window observation stopped");
-                            long captureRevision = captureEvents.revision();
-                            ViewDebugChannel.CaptureWindow currentWindow = () -> events == captureEvents && !captureEvents.isClosed()
-                                    && captureEvents.revision() == captureRevision && targetRevision == captureGeneration;
+                            long captureRevision = captureEvents.captureRevision();
+                            ViewDebugChannel.CaptureWindow currentWindow = captureFence(captureEvents, captureRevision, captureGeneration);
                             try (ParcelFileDescriptor destination = ParcelFileDescriptor.CREATOR.createFromParcel(data)) {
                                 complete(data);
                                 long identity = Binder.clearCallingIdentity();
                                 try {
                                     int size = windows.capture(captured, allowed(), channel,
-                                            ViewDebugChannel.Format.values()[format], destination, currentWindow);
+                                            ViewDebugChannel.Format.values()[format], destination, currentWindow, capturePrompt(captured));
                                     if (!currentWindow.isCurrent()) {
-                                        android.util.Log.w("FingerprintPay", "FP320-CAP-REVISION_CHANGED app=" + captured.packageName);
+                                        android.util.Log.w("FingerprintPay", "FP320-CAP-REVISION_CHANGED app=" + captured.packageName
+                                                + " cause=" + currentWindow.invalidReason());
                                         throw new IllegalStateException("Window changed during capture");
                                     }
                                     reply.writeNoException(); reply.writeInt(size); return true;
@@ -617,6 +633,7 @@ public final class SystemBootstrap extends Binder {
                             Rect keyboard = Rect.CREATOR.createFromParcel(data); long until = data.readLong(); int volume = data.readInt();
                             long nextVersion = data.readLong(); complete(data);
                             if (nextVersion <= 0) throw new SecurityException("Credential version required");
+                            windows.requireUnobscured(protectedWindow);
                             if (input == null || lease != null) throw new IllegalStateException("Input protection unavailable");
                             if (filter == null) filter = InputFilterChain.attach(guard, work -> handler.post(work));
                             if (!filter.attached()) throw new IllegalStateException("Input protection unavailable");
@@ -735,7 +752,7 @@ public final class SystemBootstrap extends Binder {
                             window.activity, window.uid)) throw new SecurityException("Parallel capture target unavailable");
                     observed = events;
                     if (observed == null || observed.isClosed()) throw new IllegalStateException("Observation stopped");
-                    revision = observed.revision();
+                    revision = observed.captureRevision();
                     packages = allowed();
                     if (nativePath) {
                         format = data.readInt();
@@ -746,21 +763,28 @@ public final class SystemBootstrap extends Binder {
                     complete(data);
                 }
                 // Both host requests may wait independently. Revalidate the shared state before replying.
-                ViewDebugChannel.CaptureWindow current = () -> events == observed && !observed.isClosed()
-                        && observed.revision() == revision && targetRevision == generation;
+                ViewDebugChannel.CaptureWindow current = captureFence(observed, revision, generation);
+                IBinder ownPrompt = capturePrompt(window);
                 int size = 0;
                 android.os.Bundle structure = null;
                 if (nativePath) {
                     long identity = Binder.clearCallingIdentity();
                     try {
                         size = windows.capture(window, packages, channel, ViewDebugChannel.Format.values()[format],
-                                destination, current);
+                                destination, current, ownPrompt);
                     } finally { Binder.restoreCallingIdentity(identity); }
                 } else {
+                    windows.requireUnobscured(window, ownPrompt);
                     structure = WeChatAutofill.capture(windows, window);
+                    windows.requireUnobscured(window, ownPrompt);
                 }
                 synchronized (this) {
-                    if (closed || !current.isCurrent() || requireTarget(token, generation) != window)
+                    if (!current.isCurrent()) {
+                        android.util.Log.i("FingerprintPay", "FP320-CAP-DISCARDED path="
+                                + (nativePath ? "NATIVE" : "AUTOFILL") + " cause=" + current.invalidReason());
+                        throw new IllegalStateException("Window changed during parallel capture");
+                    }
+                    if (closed || requireTarget(token, generation) != window)
                         throw new IllegalStateException("Window changed during parallel capture");
                 }
                 reply.writeNoException();
@@ -773,6 +797,12 @@ public final class SystemBootstrap extends Binder {
             } finally {
                 if (destination != null) try { destination.close(); } catch (java.io.IOException ignored) { }
             }
+        }
+
+        private IBinder capturePrompt(SystemWindowAccess.Window window) {
+            TouchGuard.Session currentLease = lease;
+            return prompt && currentLease != null && window.sameTarget(leaseWindow) && guard.valid(currentLease)
+                    && biometric != null ? biometric.promptWindow(worker) : null;
         }
 
         private boolean usesPaymentDim() { return leaseWindow != null && leaseWindow.protectTouch && PACKAGES[0].equals(leaseWindow.packageName); }
@@ -810,13 +840,14 @@ public final class SystemBootstrap extends Binder {
                     if (SystemClock.elapsedRealtime() >= until) throw new IllegalStateException("Fingerprint overlay remained visible");
                     handler.postDelayed(() -> completeAuthentication(callback, expected, true, 0, until), 50); return;
                 }
+                long captureRevision = events.captureRevision();
                 long revision = events.revision(), now = SystemClock.elapsedRealtime();
                 if (restoreRevision != revision) { restoreRevision = revision; restoreSince = now; }
                 if (now - restoreSince < 100) {
                     if (now >= until) throw new IllegalStateException("Window restoration expired");
                     handler.postDelayed(() -> completeAuthentication(callback, expected, true, 0, until), 50); return;
                 }
-                guard.resume(expected, revision); processedRevision = revision; prompt = false; authorized = expected;
+                guard.resume(expected, revision); processedCaptureRevision = captureRevision; prompt = false; authorized = expected;
                 authResult(callback, true, 0);
             } catch (Exception failure) {
                 if (success) reportUnavailable("authentication-restoration", failure);
@@ -852,11 +883,13 @@ public final class SystemBootstrap extends Binder {
                 if (observedWindows.size() >= 16) window = null;
                 else observedWindows.put(window.token, window);
             }
-            if (window == null && windowDelivered && lastWindow == null) return;
-            windowDelivered = true; lastWindow = window;
+            long generation = targetRevision;
+            if (windowDelivered && (window == null ? lastWindow == null : deliveredGeneration == generation
+                    && window.sameTarget(lastWindow) && window.activity.equals(lastWindow.activity))) return;
+            windowDelivered = true; deliveredGeneration = generation; lastWindow = window;
             SystemWindowAccess.Window value = window;
             send(RuntimeProtocol.WINDOW, data -> {
-                data.writeLong(targetRevision); data.writeInt(ViewDebugChannel.supportedFormat().ordinal());
+                data.writeLong(generation); data.writeInt(ViewDebugChannel.supportedFormat().ordinal());
                 data.writeInt(value == null ? 0 : 1);
                 if (value != null) {
                     data.writeString(value.packageName); data.writeString(value.activity); data.writeInt(value.uid);

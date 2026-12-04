@@ -38,7 +38,7 @@ public final class SystemBiometric {
         final int presentation, display;
         final Result result;
         volatile DirectFingerprint direct;
-        FingerprintDialog dialog;
+        volatile FingerprintDialog dialog;
         Runnable sensorChanged;
         volatile android.graphics.Rect sensor;
         long id = -1;
@@ -342,6 +342,12 @@ public final class SystemBiometric {
     public boolean authenticating(IBinder owner) {
         Request request = active;
         return request != null && request.owner.equals(owner);
+    }
+
+    IBinder promptWindow(IBinder owner) {
+        Request request = active;
+        FingerprintDialog dialog = request == null || !request.owner.equals(owner) ? null : request.dialog;
+        return dialog == null ? null : dialog.windowToken();
     }
 
     android.graphics.Rect sensorBounds(IBinder owner) {

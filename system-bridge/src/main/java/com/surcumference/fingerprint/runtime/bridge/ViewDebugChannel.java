@@ -16,7 +16,10 @@ import java.util.concurrent.Semaphore;
 
 public final class ViewDebugChannel {
     public enum Format { ENCODED, TEXT }
-    public interface CaptureWindow { boolean isCurrent(); }
+    public interface CaptureWindow {
+        boolean isCurrent();
+        default String invalidReason() { return "WINDOW_CHANGED"; }
+    }
     private static final int MAX_BYTES = 4 * 1024 * 1024;
     private static final int FAST_TIMEOUT_MS = 750;
     private static final int TEXT_TOTAL_TIMEOUT_MS = 5000;
@@ -34,7 +37,7 @@ public final class ViewDebugChannel {
         long idleDeadline, lastProgress = started, commandMs = -1;
         long firstRead = -1, lastRead = -1, maxReadGapMs;
         int readBytes, sentBytes;
-        String phase = "COMMAND", failureCode;
+        String phase = "COMMAND", failureCode, invalidation;
 
         Transfer(Format format, CaptureWindow window) {
             text = format == Format.TEXT;
@@ -48,6 +51,7 @@ public final class ViewDebugChannel {
         void checkCurrentWindow() throws IOException {
             if (text && !window.isCurrent()) {
                 failureCode = "REVISION_CHANGED";
+                invalidation = window.invalidReason();
                 throw new IOException("Window changed during capture");
             }
         }
@@ -81,7 +85,8 @@ public final class ViewDebugChannel {
                     + " commandMs=" + commandMs + " idleMs=" + (now - lastProgress)
                     + " firstByteMs=" + (firstRead < 0 ? -1 : firstRead - started)
                     + " maxReadGapMs=" + maxReadGapMs + " sinceReadMs=" + (lastRead < 0 ? -1 : now - lastRead)
-                    + " readBytes=" + readBytes + " sentBytes=" + sentBytes;
+                    + " readBytes=" + readBytes + " sentBytes=" + sentBytes
+                    + (invalidation == null ? "" : " cause=" + invalidation);
             if (error == null) Log.i("FingerprintPay", details);
             else Log.w("FingerprintPay", details + " error=" + error.getClass().getSimpleName()
                     + (error instanceof ErrnoException ? " errno=" + ((ErrnoException) error).errno : ""));

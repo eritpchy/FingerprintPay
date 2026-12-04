@@ -39,6 +39,8 @@ final class PaymentSnapshots implements AutoCloseable {
     private WindowIdentity textWindow;
     private WindowIdentity accessibilityWindow;
     private WindowIdentity parallelWindow;
+    private WindowIdentity reportedRouteWindow;
+    private String reportedRouteReason;
     private CapturePath parallelPath;
     private ThreadPoolExecutor parallelPool;
     private PaymentPresentation presentation, paymentPresentation;
@@ -147,11 +149,28 @@ final class PaymentSnapshots implements AutoCloseable {
     }
 
     PaymentSnapshot read(WorkerBridge.Target target, long appVersion, long credentialVersion, boolean confirming) throws Exception {
-        if (credentialVersion != 0 && appVersion == WeChatParallelCapture.VERSION && bridge.backend() == RuntimeProtocol.ZYGISK
-                && target.identity.displayId == 0 && target.frame.height() > target.frame.width()
-                && WeChatParallelCapture.supports(context, target.identity.packageName, target.activity, target.identity.uid))
-            return readParallel(target, appVersion, credentialVersion, confirming);
+        if ("com.tencent.mm".equals(target.identity.packageName)) {
+            String reason = parallelRouteReason(target, appVersion, credentialVersion);
+            if (!target.identity.sameWindow(reportedRouteWindow) || !reason.equals(reportedRouteReason)) {
+                reportedRouteWindow = target.identity;
+                reportedRouteReason = reason;
+                Log.i("FingerprintPay", "FP320-CAPTURE-ROUTE app=com.tencent.mm versionCode=" + appVersion
+                        + " sdk=" + android.os.Build.VERSION.SDK_INT + " path="
+                        + ("ELIGIBLE".equals(reason) ? "PARALLEL" : "NATIVE") + " reason=" + reason);
+            }
+            if ("ELIGIBLE".equals(reason)) return readParallel(target, appVersion, credentialVersion, confirming);
+        }
         return readNative(target, appVersion, credentialVersion, confirming, false);
+    }
+
+    private String parallelRouteReason(WorkerBridge.Target target, long appVersion, long credentialVersion) {
+        if (android.os.Build.VERSION.SDK_INT < 26) return "SDK";
+        if (appVersion != WeChatParallelCapture.VERSION) return "APP_VERSION";
+        if (bridge.backend() != RuntimeProtocol.ZYGISK) return "BACKEND";
+        if (target.identity.displayId != 0 || target.frame.height() <= target.frame.width()) return "WINDOW_MODE";
+        if (credentialVersion == 0) return "NO_CREDENTIAL";
+        return WeChatParallelCapture.supports(context, target.identity.packageName, target.activity, target.identity.uid)
+                ? "ELIGIBLE" : "HOST_OR_ACTIVITY";
     }
 
     private PaymentSnapshot readNative(WorkerBridge.Target target, long appVersion, long credentialVersion,

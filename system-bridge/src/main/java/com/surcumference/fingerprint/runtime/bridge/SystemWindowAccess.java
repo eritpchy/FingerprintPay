@@ -6,8 +6,10 @@ import android.os.IBinder;
 import android.os.Handler;
 import android.os.IInterface;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.view.WindowManager;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -16,6 +18,19 @@ public final class SystemWindowAccess {
     private final Object service, lock;
     private final Context context;
     private final int systemUiAppId;
+    private final int statusBarHeightId;
+    private int reportedOcclusionType;
+    private long reportedOcclusionAt;
+    private String reportedOcclusionPackage;
+
+    private static final class CaptureRejected extends IllegalStateException {
+        final String reason;
+
+        CaptureRejected(String message, String reason) {
+            super(message);
+            this.reason = reason;
+        }
+    }
     private volatile java.util.Map<Integer, Set<String>> enabledUsers = java.util.Collections.emptyMap();
 
     void enabled(java.util.Map<Integer, Set<String>> users) {
@@ -75,6 +90,8 @@ public final class SystemWindowAccess {
         context = (Context) Reflection.field(service, "mContext");
         try { systemUiAppId = context.getPackageManager().getApplicationInfo("com.android.systemui", 0).uid % 100000; }
         catch (android.content.pm.PackageManager.NameNotFoundException unavailable) { throw new IllegalStateException("SystemUI identity unavailable"); }
+        statusBarHeightId = android.os.Build.VERSION.SDK_INT < 28
+                ? context.getResources().getIdentifier("status_bar_height", "dimen", "android") : 0;
         Object found;
         try { found = Reflection.field(service, "mGlobalLock"); }
         catch (NoSuchFieldException legacy) { found = Reflection.field(service, "mWindowMap"); }
@@ -259,34 +276,106 @@ public final class SystemWindowAccess {
         return display == null ? null : Reflection.field(display, "mCurrentFocus");
     }
 
-    private Object topology() throws ReflectiveOperationException {
+    private WindowEvents.Topology topology() throws ReflectiveOperationException {
         synchronized (lock) {
             Object display = android.os.Build.VERSION.SDK_INT < 28 ? null : focusedDisplayLocked();
             int id = display == null ? 0 : ((Number) Reflection.call(display, "getDisplayId")).intValue();
             Object focus = focusedStateLocked();
             IBinder focused = focus == null ? null : ((IInterface) Reflection.field(focus, "mClient")).asBinder();
             WindowManager.LayoutParams focusAttrs = focus == null ? null : (WindowManager.LayoutParams) Reflection.field(focus, "mAttrs");
+            Object focusState = Arrays.asList(id, focused);
             if (focusAttrs == null || !enabled(ownerUid(focus), focusAttrs.packageName))
-                return Arrays.asList(id, focused);
+                return new WindowEvents.Topology(focusState, Collections.emptyMap(), Collections.emptyMap());
             java.util.Map<?, ?> all = (java.util.Map<?, ?>) Reflection.field(service, "mWindowMap");
             if (all.size() > 2048) throw new IllegalStateException("Window metadata exceeds limit");
             java.util.Map<IBinder, Object> visible = new java.util.HashMap<>();
+            boolean absoluteLayers = android.os.Build.VERSION.SDK_INT < 28;
+            java.util.Map<IBinder, Object> captureWindows = absoluteLayers ? new java.util.HashMap<>() : visible;
+            Rect focusFrame = absoluteLayers ? windowFrame(focus) : null;
+            int focusLayer = absoluteLayers ? windowLayer(focus) : 0;
+            int statusBarBottom = absoluteLayers ? collapsedStatusBarBottom(focus, focusFrame) : 0;
             for (Object window : all.values()) {
                 if (((Number) Reflection.call(window, "getDisplayId")).intValue() != id) continue;
-                boolean shown;
-                try { shown = Boolean.TRUE.equals(Reflection.call(window, "isVisible")); }
-                catch (NoSuchMethodException legacy) { shown = Boolean.TRUE.equals(Reflection.call(window, "isVisibleLw")); }
-                if (!shown) continue;
+                if (!visible(window)) continue;
                 WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(window, "mAttrs");
                 Rect frame = windowFrame(window);
-                Object layer;
-                try { layer = Reflection.field(window, "mLastLayer"); }
-                catch (NoSuchFieldException legacy) { layer = Reflection.field(window, "mLayer"); }
+                int layer = windowLayer(window);
                 IBinder token = ((IInterface) Reflection.field(window, "mClient")).asBinder();
-                visible.put(token, Arrays.asList(new Rect(frame), attrs.flags, Reflection.field(attrs, "privateFlags"), attrs.type,
-                        attrs.alpha, attrs.dimAmount, layer));
+                Object attributes = Arrays.asList(new Rect(frame), attrs.flags, Reflection.field(attrs, "privateFlags"),
+                        attrs.type, attrs.alpha, attrs.dimAmount);
+                visible.put(token, Arrays.asList(attributes, layer));
+                // Windows behind or outside the focused window cannot change its exported view tree.
+                if (absoluteLayers && (token.equals(focused) || layer >= focusLayer && Rect.intersects(focusFrame, frame)
+                        && !collapsedStatusBar(window, attrs, frame, statusBarBottom)))
+                    captureWindows.put(token, attributes);
             }
-            return Arrays.asList(id, focused, visible);
+            return new WindowEvents.Topology(focusState, visible, captureWindows);
+        }
+    }
+
+    private static int windowLayer(Object window) throws ReflectiveOperationException {
+        try { return ((Number) Reflection.field(window, "mLastLayer")).intValue(); }
+        catch (NoSuchFieldException legacy) { return ((Number) Reflection.field(window, "mLayer")).intValue(); }
+    }
+
+    private static boolean visible(Object window) throws ReflectiveOperationException {
+        try { return Boolean.TRUE.equals(Reflection.call(window, "isVisible")); }
+        catch (NoSuchMethodException legacy) { return Boolean.TRUE.equals(Reflection.call(window, "isVisibleLw")); }
+    }
+
+    private int collapsedStatusBarBottom(Object focus, Rect frame) throws ReflectiveOperationException {
+        int height = statusBarHeightId == 0 ? 0 : context.getResources().getDimensionPixelSize(statusBarHeightId);
+        try { height = Math.max(height, ((Rect) Reflection.field(focus, "mStableInsets")).top); }
+        catch (NoSuchFieldException unavailable) { }
+        return Math.min(height, frame.height() / 4);
+    }
+
+    private boolean collapsedStatusBar(Object window, WindowManager.LayoutParams attrs, Rect frame, int bottom)
+            throws ReflectiveOperationException {
+        // Transient status bar visibility is independent of the focused app's fullscreen layout.
+        return attrs.type == WindowManager.LayoutParams.TYPE_STATUS_BAR
+                && (attrs.flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0
+                && frame.top == 0 && frame.bottom <= bottom && !frame.isEmpty()
+                && "com.android.systemui".equals(attrs.packageName) && ownerUid(window) % 100000 == systemUiAppId;
+    }
+
+    void requireUnobscured(Window target) throws ReflectiveOperationException {
+        requireUnobscured(target, null);
+    }
+
+    void requireUnobscured(Window target, IBinder ownPrompt) throws ReflectiveOperationException {
+        if (android.os.Build.VERSION.SDK_INT >= 28) return;
+        synchronized (lock) {
+            Object focus = focusedStateLocked();
+            if (focus == null || !target.token.equals(((IInterface) Reflection.field(focus, "mClient")).asBinder()))
+                throw new CaptureRejected("Payment focus changed", "FOCUS_CHANGED");
+            Rect frame = windowFrame(focus);
+            if (!target.frame.equals(frame)) throw new CaptureRejected("Payment bounds changed", "BOUNDS_CHANGED");
+            Rect content = new Rect(frame);
+            Rect stable = (Rect) Reflection.field(focus, "mStableFrame");
+            if (stable != null) content.intersect(stable);
+            int layer = windowLayer(focus), statusBarBottom = collapsedStatusBarBottom(focus, frame);
+            java.util.Map<?, ?> all = (java.util.Map<?, ?>) Reflection.field(service, "mWindowMap");
+            if (all.size() > 2048) throw new IllegalStateException("Window metadata exceeds limit");
+            for (Object window : all.values()) {
+                if (window == focus || ((Number) Reflection.call(window, "getDisplayId")).intValue() != target.displayId
+                        || !visible(window) || windowLayer(window) < layer) continue;
+                if (ownPrompt != null && ownPrompt.equals(((IInterface) Reflection.field(window, "mClient")).asBinder()))
+                    continue;
+                WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(window, "mAttrs");
+                Rect bounds = windowFrame(window);
+                if (attrs.alpha <= 0 || !Rect.intersects(content, bounds)
+                        || collapsedStatusBar(window, attrs, bounds, statusBarBottom)) continue;
+                long now = SystemClock.elapsedRealtime();
+                if (reportedOcclusionType != attrs.type || !target.packageName.equals(reportedOcclusionPackage)
+                        || now - reportedOcclusionAt >= 2000) {
+                    reportedOcclusionType = attrs.type;
+                    reportedOcclusionPackage = target.packageName;
+                    reportedOcclusionAt = now;
+                    android.util.Log.i("FingerprintPay", "FP320-CAP-OCCLUDED app=" + target.packageName + " type=" + attrs.type);
+                }
+                throw new CaptureRejected("Payment window is obscured", "OCCLUDED");
+            }
         }
     }
 
@@ -342,16 +431,50 @@ public final class SystemWindowAccess {
     public int capture(Window target, Set<String> enabled, ViewDebugChannel channel, ViewDebugChannel.Format format,
                        ParcelFileDescriptor destination, ViewDebugChannel.CaptureWindow window)
             throws Exception {
+        return capture(target, enabled, channel, format, destination, window, null);
+    }
+
+    int capture(Window target, Set<String> enabled, ViewDebugChannel channel, ViewDebugChannel.Format format,
+                ParcelFileDescriptor destination, ViewDebugChannel.CaptureWindow window, IBinder ownPrompt)
+            throws Exception {
         if (target == null || !target.sameTarget(focused(enabled))) {
             android.util.Log.w("FingerprintPay", "FP320-CAP-FOCUS_BEFORE");
             throw new IllegalStateException("Window changed");
         }
-        int bytes = channel.transfer(target.client, format, destination, window);
+        requireUnobscured(target, ownPrompt);
+        ViewDebugChannel.CaptureWindow current = android.os.Build.VERSION.SDK_INT < 28
+                ? liveCaptureWindow(target, window, ownPrompt) : window;
+        int bytes = channel.transfer(target.client, format, destination, current);
         if (!target.sameTarget(focused(enabled))) {
             android.util.Log.w("FingerprintPay", "FP320-CAP-FOCUS_AFTER app=" + target.packageName);
             throw new IllegalStateException("Window changed during capture");
         }
+        requireUnobscured(target, ownPrompt);
         return bytes;
+    }
+
+    private ViewDebugChannel.CaptureWindow liveCaptureWindow(Window target, ViewDebugChannel.CaptureWindow window,
+                                                            IBinder ownPrompt) {
+        return new ViewDebugChannel.CaptureWindow() {
+            private long nextCheck;
+            private String invalidation;
+
+            @Override public boolean isCurrent() {
+                if (!window.isCurrent()) return false;
+                long now = SystemClock.elapsedRealtime();
+                if (now < nextCheck) return true;
+                nextCheck = now + 100;
+                // A non-focusable overlay can become visible before the legacy window listener is notified.
+                try { requireUnobscured(target, ownPrompt); return true; }
+                catch (CaptureRejected unavailable) { invalidation = unavailable.reason; }
+                catch (ReflectiveOperationException | IllegalStateException unavailable) { invalidation = "WINDOW_METADATA"; }
+                return false;
+            }
+
+            @Override public String invalidReason() {
+                return invalidation == null ? window.invalidReason() : invalidation;
+            }
+        };
     }
 
 }
