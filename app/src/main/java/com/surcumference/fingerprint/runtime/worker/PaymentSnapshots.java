@@ -69,6 +69,8 @@ final class PaymentSnapshots implements AutoCloseable {
 
     void confirmPresentation() { paymentPresentation = presentation; }
 
+    boolean capturedPaymentMethodList() { return "payment-methods".equals(stage); }
+
     Set<String> controls(String container) {
         Set<String> result = new HashSet<>(inputs);
         result.addAll(Arrays.asList(container.split(":")));
@@ -148,7 +150,9 @@ final class PaymentSnapshots implements AutoCloseable {
             binaryMillis = SystemClock.elapsedRealtime() - started;
             PaymentAdapter.Candidate candidate = adapter.recognize(target.identity.packageName, appVersion,
                     target.activity, tree, Collections.emptyMap());
-            if (current.sameStructure(paymentPresentation) || accessibilityWindow != null
+            boolean selectingMethod = NativePaymentAdapter.selectingPaymentMethod(target.identity.packageName, appVersion,
+                    target.activity, tree);
+            if (selectingMethod || current.sameStructure(paymentPresentation) || accessibilityWindow != null
                     && accessibilityWindow.sameWindow(target.identity)) selectors = Collections.emptySet();
             else if (candidate != null && !current.sameStructure(presentation)) {
                 long labelsStarted = SystemClock.elapsedRealtime();
@@ -157,7 +161,7 @@ final class PaymentSnapshots implements AutoCloseable {
                 selectorMillis = SystemClock.elapsedRealtime() - labelsStarted;
             }
             presentation = current;
-            boolean selecting = current.showsAny(selectors);
+            boolean selecting = selectingMethod || current.showsAny(selectors);
             return new Probe(current, selecting, candidate != null && !selecting,
                     selecting || candidate == null ? null : credentialVersion == 0 ? missing(target, candidate, snapshotAt)
                     : candidate.stableIds ? snapshot(target, candidate, tree, text, snapshotAt, credentialVersion) : null);
@@ -224,6 +228,11 @@ final class PaymentSnapshots implements AutoCloseable {
             TextViewDecoder.Snapshot exported = format == 1 ? TextViewDecoder.inspect(encoded, target.frame.left, target.frame.top) : null;
             ViewTree tree = exported == null ? EncodedViewDecoder.decode(encoded) : exported.tree;
             presentation = new PaymentPresentation(tree);
+            if (NativePaymentAdapter.selectingPaymentMethod(target.identity.packageName, appVersion, target.activity, tree)) {
+                stage = "payment-methods";
+                report(target, "SELECTING", started, null);
+                return null;
+            }
             stage = "recognize";
             PaymentAdapter.Candidate candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity,
                     tree, exported != null && jdTextSnapshot(target)

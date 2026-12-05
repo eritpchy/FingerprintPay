@@ -24,6 +24,11 @@ public final class NativePaymentAdapter implements PaymentAdapter {
         }
     }
 
+    public static boolean selectingPaymentMethod(String pkg, long version, String activity, ViewTree tree) {
+        return com.surcumference.fingerprint.runtime.bridge.AlipayWindow.matches(pkg, activity)
+                && AlipayPaymentAdapter.longPasswordStageHidden(tree);
+    }
+
     @Override public Candidate recognize(String pkg, long version, String activity, ViewTree tree,
                                          Map<String, Character> labels) {
         if (!acceptsWindow(pkg, activity) || tree == null || labels == null) return null;

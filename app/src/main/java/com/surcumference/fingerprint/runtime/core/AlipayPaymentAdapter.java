@@ -8,13 +8,41 @@ import java.util.Map;
 import java.util.Set;
 
 public final class AlipayPaymentAdapter implements PaymentAdapter {
+    private static final String KEYBOARD = "com.alipay.android.app.safepaybase.alikeyboard.AlipayKeyboard";
+
+    static boolean longPasswordStageHidden(ViewTree tree) {
+        int keyboard = -1;
+        boolean retainedInput = false;
+        for (int i = 0; i < tree.nodes.size(); i++) {
+            ViewTree.Node node = tree.nodes.get(i);
+            if (KEYBOARD.equals(node.type)) {
+                if (keyboard >= 0 || !explicitlyHidden(node)) return false;
+                keyboard = i;
+            }
+            if (passwordField(node) && node.number("layout:width", 0) > 0 && node.number("layout:height", 0) > 0) {
+                if (node.flag("focus:isFocused")) return false;
+                retainedInput = true;
+            }
+        }
+        if (!retainedInput || keyboard < 0) return false;
+        Set<String> keys = new HashSet<>();
+        for (int i = keyboard + 1; i < tree.nodes.size() && tree.descendant(i, keyboard); i++)
+            keys.add(id(tree.nodes.get(i)));
+        return longForm(keys) && keys.contains("key_del1");
+    }
+
+    private static boolean explicitlyHidden(ViewTree.Node node) {
+        double visibility = node.number("misc:visibility", -1);
+        return visibility == 4 || visibility == 8 || node.number("drawing:alpha", -1) == 0;
+    }
+
     @Override public Candidate recognize(String pkg, long version, String activity, ViewTree tree, Map<String, Character> labels) {
         if (!AlipayWindow.matches(pkg, activity) || tree == null || labels == null) return null;
         int keyboard = -1, numbers = -1;
         for (int i = 0; i < tree.nodes.size(); i++) {
             ViewTree.Node node = tree.nodes.get(i);
             if (tree.bounds(i) == null) continue;
-            if (node.type.equals("com.alipay.android.app.safepaybase.alikeyboard.AlipayKeyboard")) {
+            if (KEYBOARD.equals(node.type)) {
                 if (keyboard >= 0) return null;
                 keyboard = i;
             }
@@ -28,13 +56,11 @@ public final class AlipayPaymentAdapter implements PaymentAdapter {
         Set<String> controls = new HashSet<>();
         for (int i = 0; i < tree.nodes.size(); i++) if (tree.descendant(i, keyboard) && tree.key(i) != null)
             controls.add(id(tree.nodes.get(i)));
-        boolean longForm = controls.contains("key_enter") && (controls.contains("key_123") || controls.contains("key_ABC"));
-        if (longForm) {
+        if (longForm(controls)) {
             String input = null;
             for (int i = 0; i < tree.nodes.size(); i++) {
                 ViewTree.Node node = tree.nodes.get(i);
-                if (!tree.visible(i) || !(node.type.equals("com.flybird.FBBorderInput")
-                        || "input_et_password".equals(id(node)) && node.type.equals("android.widget.EditText"))) continue;
+                if (!tree.visible(i) || !passwordField(node)) continue;
                 if (input != null || !node.flag("focus:isFocused") || tree.key(i) == null) return null;
                 input = node.address;
             }
@@ -72,6 +98,15 @@ public final class AlipayPaymentAdapter implements PaymentAdapter {
             if (character == null || character < '0' || character > '9' || mapped.put(character, key) != null) return null;
         }
         return candidate(tree, keyboard, mapped, missing);
+    }
+
+    private static boolean longForm(Set<String> controls) {
+        return controls.contains("key_enter") && (controls.contains("key_123") || controls.contains("key_ABC"));
+    }
+
+    private static boolean passwordField(ViewTree.Node node) {
+        return "com.flybird.FBBorderInput".equals(node.type)
+                || "android.widget.EditText".equals(node.type) && "input_et_password".equals(id(node));
     }
 
     private static String id(ViewTree.Node node) { return node.resource.substring(node.resource.lastIndexOf('/') + 1); }

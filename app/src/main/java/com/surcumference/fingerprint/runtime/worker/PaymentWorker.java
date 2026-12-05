@@ -40,6 +40,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
     private String authorizationStage = "idle";
     private String lastWindowOutcome;
     private WindowIdentity matchedWindow;
+    private WindowIdentity observedMethodList;
     private long matchedAt;
     private android.widget.Toast notice;
     private int notices;
@@ -104,6 +105,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             episodes.clear(); active = null;
         }
         if (!accepted || enrollment) {
+            observedMethodList = null;
             observation.windowChanged(null); return;
         }
         if (watchTarget != null) watchTarget = target;
@@ -120,14 +122,22 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
 
     private void scheduleWatch() {
         handler.removeCallbacks(watch);
-        if (!closed && !enrollment && !sampling && watchTarget != null && active != null && input == null)
-            handler.postDelayed(watch, snapshots.watchDelayMillis(!active.ended && active.missingSince >= 0, active.ended));
+        if (closed || enrollment || sampling || watchTarget == null || input != null) return;
+        if (active != null) handler.postDelayed(watch, snapshots.watchDelayMillis(!active.ended && active.missingSince >= 0, active.ended));
+        else if (watchTarget.identity.equals(observedMethodList)) handler.postDelayed(watch, 750);
     }
 
     private void watchPresentation() {
         WorkerBridge.Target target = bridge.target();
-        if (closed || enrollment || authenticationOwned && systemPrompt || watchTarget == null || target == null || active == null
+        if (closed || enrollment || authenticationOwned && systemPrompt || watchTarget == null || target == null
                 || !watchTarget.identity.equals(target.identity) || sampling || input != null) return;
+        if (active == null) {
+            if (target.identity.equals(observedMethodList)) {
+                sampling = true;
+                observation.windowChanged(target.identity);
+            }
+            return;
+        }
         try {
             captures++;
             presentationObserved(target, snapshots.probe(target, active.snapshot.credentialVersion), SystemClock.elapsedRealtime());
@@ -205,7 +215,17 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         android.content.pm.PackageInfo info = context.getPackageManager().getPackageInfo(window.packageName, 0);
         long version = android.os.Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
         captures++;
-        return snapshots.read(target, version, credentialVersion, confirming);
+        PaymentSnapshot snapshot = snapshots.read(target, version, credentialVersion, confirming);
+        if (!confirming) observePaymentMethodList(target, snapshots.capturedPaymentMethodList());
+        return snapshot;
+    }
+
+    void observePaymentMethodList(WorkerBridge.Target target, boolean selecting) throws Exception {
+        if (!selecting) observedMethodList = null;
+        else if (active == null && !authenticationOwned && input == null && !target.identity.equals(observedMethodList)) {
+            bridge.endEpisode(target);
+            observedMethodList = target.identity;
+        }
     }
 
     private PaymentSnapshot captureFresh(WindowIdentity window, boolean confirming) throws Exception {
@@ -224,7 +244,10 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             episodes.remove(target.token); episode = null;
         }
         if (snapshot == null) {
-            if (episode == null) return true;
+            if (episode == null) {
+                if (!window.equals(observedMethodList)) return true;
+                watchTarget = target;
+            }
             sampling = false; scheduleWatch(); return false;
         }
         if ((episode == null || !episode.attempted) && SystemClock.elapsedRealtime() - snapshot.capturedAt > PaymentSessionEngine.MAX_SNAPSHOT_AGE_MS)
