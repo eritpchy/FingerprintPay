@@ -796,8 +796,9 @@ public final class SystemBootstrap extends Binder {
 
         private boolean usesPaymentDim() { return leaseWindow != null && leaseWindow.protectTouch && PACKAGES[0].equals(leaseWindow.packageName); }
 
-        // Android 11 only accepts a result whose opPackageName equals the top activity; without a payment
-        // lease (enrollment/save) resolve it from the same source the framework guard reads so the match holds.
+        // The foreground-activity check assumes an app caller with an Activity. system_server has no
+        // Activity of its own, so its default request attribution is "android". Request attribution
+        // is separate from the Binder caller and does not replace successful fingerprint authentication.
         private String topActivityPackage() {
             if (android.os.Build.VERSION.SDK_INT != android.os.Build.VERSION_CODES.R) return "android";
             try {
