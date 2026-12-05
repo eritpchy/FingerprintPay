@@ -17,11 +17,16 @@ import android.widget.TextView;
 
 @android.annotation.TargetApi(30)
 final class FingerprintDialog implements AutoCloseable {
+    private static final long FADE_IN_MS = 100;
+    private static final long FADE_OUT_MS = 80;
+
     interface Bounds { void changed(android.graphics.Rect bounds); }
     private final WindowManager manager;
     private final FrameLayout card;
     private final TextView guidance;
     private final Bounds bounds;
+    private final WindowManager.LayoutParams window;
+    private boolean closing;
 
     FingerprintDialog(Context context, String title, Runnable cancel, Bounds bounds, android.view.Display display,
                       int sensorId, boolean underDisplay) {
@@ -154,7 +159,7 @@ final class FingerprintDialog implements AutoCloseable {
         buttonLayout.topMargin = underDisplay ? dp(12) : 0;
         if (underDisplay) buttonLayout.gravity = Gravity.TOP | Gravity.RIGHT;
         buttonLayout.bottomMargin = underDisplay ? 0 : dp(16); card.addView(button, buttonLayout);
-        WindowManager.LayoutParams window = new WindowManager.LayoutParams(placement.width, height,
+        window = new WindowManager.LayoutParams(placement.width, height,
                 WindowManager.LayoutParams.TYPE_SYSTEM_DIALOG,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                         | (placement.centered ? 0 : WindowManager.LayoutParams.FLAG_DIM_BEHIND),
@@ -165,10 +170,13 @@ final class FingerprintDialog implements AutoCloseable {
         if (underDisplay) window.setFitInsetsTypes(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.displayCutout());
         window.setTitle("FingerprintPay - 指纹认证");
         card.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+            if (closing) return;
             int[] location = new int[2]; card.getLocationOnScreen(location);
             bounds.changed(new android.graphics.Rect(location[0], location[1], location[0] + card.getWidth(), location[1] + card.getHeight()));
         });
+        card.setAlpha(0f);
         manager.addView(card, window);
+        card.animate().alpha(1f).setDuration(FADE_IN_MS).start();
     }
 
     private int dp(float value) { return Math.round(value * card.getResources().getDisplayMetrics().density); }
@@ -177,5 +185,24 @@ final class FingerprintDialog implements AutoCloseable {
         view.setTextColor(color); view.setGravity(Gravity.CENTER); return view;
     }
     void rejected() { guidance.setText("未识别，请重试"); }
-    @Override public void close() { bounds.changed(null); if (card.isAttachedToWindow()) manager.removeViewImmediate(card); }
+    @Override public void close() {
+        if (closing) return;
+        closing = true;
+        bounds.changed(null);
+        card.animate().cancel();
+        if (!card.isAttachedToWindow()) {
+            remove();
+            return;
+        }
+        window.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        window.flags &= ~WindowManager.LayoutParams.FLAG_DIM_BEHIND;
+        try {
+            manager.updateViewLayout(card, window);
+            card.animate().alpha(0f).setDuration(FADE_OUT_MS).withEndAction(this::remove).start();
+        } catch (IllegalArgumentException detached) {
+            remove();
+        }
+    }
+
+    private void remove() { if (card.getParent() != null) manager.removeViewImmediate(card); }
 }

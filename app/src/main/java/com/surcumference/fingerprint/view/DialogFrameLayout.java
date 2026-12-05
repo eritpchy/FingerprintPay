@@ -57,6 +57,10 @@ public abstract class DialogFrameLayout<T extends DialogFrameLayout> extends Fra
     }
 
     public AlertDialog showInDialog() {
+        return showInDialog(-1);
+    }
+
+    protected AlertDialog showInDialog(int windowAnimations) {
         Context context = getContext();
         ContextThemeWrapper contextThemeWrapper = new ContextThemeWrapper(context, StyleUtils.isDarkMode(context)
                 ? android.R.style.Theme_Material_NoActionBar_Fullscreen : android.R.style.Theme_Material_Light_NoActionBar_Fullscreen);
@@ -71,6 +75,7 @@ public abstract class DialogFrameLayout<T extends DialogFrameLayout> extends Fra
         Window window = dialog.getWindow();
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         window.setBackgroundDrawable(dialogWindowBackground());
+        if (windowAnimations != -1) window.setWindowAnimations(windowAnimations);
         mDialog = dialog;
         dialog.show();
         Umeng.onResume(getContext());

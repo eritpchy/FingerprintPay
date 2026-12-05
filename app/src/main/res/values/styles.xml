@@ -6,5 +6,9 @@
         <item name="windowActionBar">false</item>
         <item name="windowNoTitle">true</item>
     </style>
+    <style name="FingerprintPromptAnimation">
+        <item name="android:windowEnterAnimation">@anim/fingerprint_prompt_enter</item>
+        <item name="android:windowExitAnimation">@anim/fingerprint_prompt_exit</item>
+    </style>
 
 </resources>

@@ -240,7 +240,7 @@ public class AlipayPayView extends DialogFrameLayout<AlipayPayView> {
 
     @Override
     public AlertDialog showInDialog() {
-        AlertDialog dialog = super.showInDialog();
+        AlertDialog dialog = super.showInDialog(R.style.FingerprintPromptAnimation);
         dialog.setCancelable(false);
         if (dialog.getWindow() != null) dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         dialog.setOnKeyListener((dialog1, keyCode, event) -> {
