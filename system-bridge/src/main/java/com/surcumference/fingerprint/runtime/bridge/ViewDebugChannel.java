@@ -16,10 +16,6 @@ import java.util.concurrent.Semaphore;
 
 public final class ViewDebugChannel {
     public enum Format { ENCODED, TEXT }
-    public interface CaptureWindow {
-        boolean isCurrent();
-        default String invalidReason() { return "WINDOW_CHANGED"; }
-    }
     private static final int MAX_BYTES = 4 * 1024 * 1024;
     private static final int FAST_TIMEOUT_MS = 750;
     private static final int TEXT_TOTAL_TIMEOUT_MS = 5000;
@@ -32,28 +28,18 @@ public final class ViewDebugChannel {
         final long started = SystemClock.elapsedRealtime();
         final boolean text;
         final long hardDeadline;
-        final CaptureWindow window;
         final int idleTimeout;
         long idleDeadline, lastProgress = started, commandMs = -1;
         long firstRead = -1, lastRead = -1, maxReadGapMs;
         int readBytes, sentBytes;
-        String phase = "COMMAND", failureCode, invalidation;
+        String phase = "COMMAND", failureCode;
 
-        Transfer(Format format, CaptureWindow window) {
+        Transfer(Format format) {
             text = format == Format.TEXT;
-            this.window = window;
             boolean legacy = text && android.os.Build.VERSION.SDK_INT < 30;
             idleTimeout = legacy ? LEGACY_TEXT_IDLE_TIMEOUT_MS : FAST_TIMEOUT_MS;
             idleDeadline = started + idleTimeout;
             hardDeadline = started + (legacy ? LEGACY_TEXT_TOTAL_TIMEOUT_MS : text ? TEXT_TOTAL_TIMEOUT_MS : FAST_TIMEOUT_MS);
-        }
-
-        void checkCurrentWindow() throws IOException {
-            if (text && !window.isCurrent()) {
-                failureCode = "REVISION_CHANGED";
-                invalidation = window.invalidReason();
-                throw new IOException("Window changed during capture");
-            }
         }
 
         void received(int count) {
@@ -85,8 +71,7 @@ public final class ViewDebugChannel {
                     + " commandMs=" + commandMs + " idleMs=" + (now - lastProgress)
                     + " firstByteMs=" + (firstRead < 0 ? -1 : firstRead - started)
                     + " maxReadGapMs=" + maxReadGapMs + " sinceReadMs=" + (lastRead < 0 ? -1 : now - lastRead)
-                    + " readBytes=" + readBytes + " sentBytes=" + sentBytes
-                    + (invalidation == null ? "" : " cause=" + invalidation);
+                    + " readBytes=" + readBytes + " sentBytes=" + sentBytes;
             if (error == null) Log.i("FingerprintPay", details);
             else Log.w("FingerprintPay", details + " error=" + error.getClass().getSimpleName()
                     + (error instanceof ErrnoException ? " errno=" + ((ErrnoException) error).errno : ""));
@@ -100,8 +85,7 @@ public final class ViewDebugChannel {
         } catch (ReflectiveOperationException unavailable) { return Format.TEXT; }
     }
 
-    public int transfer(IInterface client, Format format, ParcelFileDescriptor destination,
-                        CaptureWindow window) throws IOException {
+    public int transfer(IInterface client, Format format, ParcelFileDescriptor destination) throws IOException {
         if (Looper.getMainLooper() != null && Looper.myLooper() == Looper.getMainLooper())
             throw new IOException("Window capture requires a worker thread");
         if (client == null || format == null || destination == null || !client.asBinder().isBinderAlive())
@@ -117,8 +101,7 @@ public final class ViewDebugChannel {
             originalFlags = Os.fcntlInt(destination.getFileDescriptor(), OsConstants.F_GETFL, 0);
             Os.fcntlInt(destination.getFileDescriptor(), OsConstants.F_SETFL, originalFlags | OsConstants.O_NONBLOCK);
             pipe = ParcelFileDescriptor.createPipe();
-            transfer = new Transfer(format, window);
-            transfer.checkCurrentWindow();
+            transfer = new Transfer(format);
             Reflection.call(client, "executeCommand", new Class<?>[]{String.class, String.class, ParcelFileDescriptor.class},
                     format == Format.ENCODED ? "DUMP_ENCODED" : "DUMP", "", pipe[1]);
             transfer.commandMs = SystemClock.elapsedRealtime() - transfer.started;
@@ -187,7 +170,6 @@ public final class ViewDebugChannel {
 
     private static void ready(StructPollfd descriptor, Transfer transfer) throws IOException, ErrnoException {
         while (true) {
-            transfer.checkCurrentWindow();
             long deadline = Math.min(transfer.idleDeadline, transfer.hardDeadline);
             long now = SystemClock.elapsedRealtime(), remaining = deadline - now;
             if (remaining <= 0) {

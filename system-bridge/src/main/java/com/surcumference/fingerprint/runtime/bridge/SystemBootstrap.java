@@ -41,6 +41,7 @@ public final class SystemBootstrap extends Binder {
     private final Map<IBinder, SystemWindowAccess.Window> attemptedWindows = java.util.Collections.synchronizedMap(new HashMap<>());
     private volatile int backends, state = RuntimeProtocol.STARTING;
     private String diagnosticCode;
+    private boolean workerReceiverRegistered;
     private int availabilityChecks, fingerprintChecks;
     private SystemWindowAccess windows;
     private volatile WindowEvents events;
@@ -53,7 +54,6 @@ public final class SystemBootstrap extends Binder {
     private final ViewDebugChannel channel = new ViewDebugChannel();
     private volatile SystemWindowAccess.Window target;
     private volatile long targetRevision = 1;
-    private volatile long processedCaptureRevision;
 
     public static void start(String backend) {
         if (android.os.Process.myUid() != 1000) throw new SecurityException("System process required");
@@ -90,16 +90,38 @@ public final class SystemBootstrap extends Binder {
         data.enforceInterface(RuntimeProtocol.BRIDGE);
         int mode = data.readInt();
         if (mode != RuntimeProtocol.XPOSED && mode != RuntimeProtocol.ZYGISK || data.dataAvail() != 0) return false;
-        backends |= mode;
-        if (backends == 3) handler.post(() -> {
-            setState(RuntimeProtocol.CONFLICT, null);
-            if (dimmer != null) dimmer.close();
-            if (guard != null) guard.cancel();
-            for (Peer peer : new ArrayList<>(peers.values())) { if (biometric != null && peer.worker != null) biometric.cancel(peer.worker); peer.notifyState(); }
-            refreshObservation();
-            if (windows != null) { ensurePeer(0, RuntimeProtocol.ZYGISK); ensurePeer(0, RuntimeProtocol.XPOSED); }
-        });
+        handler.post(() -> addBackend(mode));
         return true;
+    }
+
+    private int activeBackend() {
+        return (backends & RuntimeProtocol.ZYGISK) != 0 ? RuntimeProtocol.ZYGISK : RuntimeProtocol.XPOSED;
+    }
+
+    private void addBackend(int mode) {
+        if ((backends & mode) != 0) return;
+        backends |= mode;
+        if (state == RuntimeProtocol.STARTING || state == RuntimeProtocol.FAILED) return;
+        if (mode == RuntimeProtocol.XPOSED) {
+            try { ensurePeer(currentUser(), mode); }
+            catch (ReflectiveOperationException unavailable) { reportUnavailable("current-user", unavailable); }
+            return;
+        }
+        if (dimmer != null) dimmer.close();
+        if (guard != null) guard.cancel();
+        target = null;
+        targetRevision++;
+        for (Peer peer : new ArrayList<>(peers.values())) {
+            if (biometric != null && peer.worker != null) biometric.cancel(peer.worker);
+            peer.notifyState();
+        }
+        registerWorkers();
+        ensurePeer(0, mode);
+        refreshObservation();
+    }
+
+    private int currentUser() throws ReflectiveOperationException {
+        return (Integer) Class.forName("android.app.ActivityManager").getMethod("getCurrentUser").invoke(null);
     }
 
     private void initialize() {
@@ -140,13 +162,11 @@ public final class SystemBootstrap extends Binder {
                 capabilityCode = capabilityCode == null ? code : capabilityCode + ", " + code;
                 biometric = null;
             }
-            if (backends == 3) setState(RuntimeProtocol.CONFLICT, null);
-            else setState(capabilityCode == null ? RuntimeProtocol.ACTIVE : RuntimeProtocol.UNSUPPORTED, capabilityCode);
+            setState(capabilityCode == null ? RuntimeProtocol.ACTIVE : RuntimeProtocol.UNSUPPORTED, capabilityCode);
             registerLifecycle();
             if ((backends & RuntimeProtocol.ZYGISK) != 0) registerWorkers();
-            int user = (Integer) Class.forName("android.app.ActivityManager").getMethod("getCurrentUser").invoke(null);
             if ((backends & RuntimeProtocol.ZYGISK) != 0) ensurePeer(0, RuntimeProtocol.ZYGISK);
-            if ((backends & RuntimeProtocol.XPOSED) != 0) ensurePeer(user, RuntimeProtocol.XPOSED);
+            if ((backends & RuntimeProtocol.XPOSED) != 0) ensurePeer(currentUser(), RuntimeProtocol.XPOSED);
             refreshObservation();
         } catch (Throwable failure) {
             fail("FP-BRIDGE-INIT", failure);
@@ -223,11 +243,9 @@ public final class SystemBootstrap extends Binder {
                 "android.intent.action.USER_STOPPED", "android.intent.action.USER_REMOVED", Intent.ACTION_SCREEN_OFF,
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT}) filter.addAction(action);
         registerLifecycleReceiver(receiver, filter);
-        if ((backends & RuntimeProtocol.XPOSED) != 0) {
-            android.content.IntentFilter updates = new android.content.IntentFilter(Intent.ACTION_PACKAGE_REPLACED);
-            updates.addDataScheme("package");
-            registerLifecycleReceiver(receiver, updates);
-        }
+        android.content.IntentFilter updates = new android.content.IntentFilter(Intent.ACTION_PACKAGE_REPLACED);
+        updates.addDataScheme("package");
+        registerLifecycleReceiver(receiver, updates);
     }
 
     private void registerLifecycleReceiver(android.content.BroadcastReceiver receiver, android.content.IntentFilter filter)
@@ -242,6 +260,7 @@ public final class SystemBootstrap extends Binder {
     }
 
     private void registerWorkers() {
+        if (workerReceiverRegistered) return;
         android.content.BroadcastReceiver receiver = new android.content.BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
                 if (!RuntimeProtocol.REGISTER.equals(intent.getAction())) return;
@@ -260,6 +279,7 @@ public final class SystemBootstrap extends Binder {
         if (android.os.Build.VERSION.SDK_INT >= 33)
             windows.context().registerReceiver(receiver, filter, "android.permission.INTERACT_ACROSS_USERS_FULL", handler, Context.RECEIVER_EXPORTED);
         else windows.context().registerReceiver(receiver, filter, "android.permission.INTERACT_ACROSS_USERS_FULL", handler);
+        workerReceiverRegistered = true;
     }
 
     private void changed() {
@@ -268,7 +288,7 @@ public final class SystemBootstrap extends Binder {
             java.util.List<SystemWindowAccess.Window> attempted;
             synchronized (attemptedWindows) { attempted = new ArrayList<>(attemptedWindows.values()); }
             for (SystemWindowAccess.Window old : attempted) if (!windows.registered(old)) attemptedWindows.remove(old.token);
-            SystemWindowAccess.Window next = backends == 3 ? null : windows.paymentWindow(TARGETS);
+            SystemWindowAccess.Window next = windows.paymentWindow(TARGETS);
             SystemWindowAccess.Window previous = target;
             for (Peer peer : peers.values()) if (biometric != null) {
                 if (peer.lease != null && peer.leaseWindow != null) {
@@ -292,14 +312,12 @@ public final class SystemBootstrap extends Binder {
                 }
             }
             if (dimmer != null) dimmer.windowChanged(next);
-            long revision = events.captureRevision();
-            if (revision != processedCaptureRevision || previous == null && next != null || previous != null && !previous.sameTarget(next)) targetRevision++;
-            processedCaptureRevision = revision;
+            if (previous == null ? next != null : !previous.sameTarget(next)) targetRevision++;
             target = next;
             if (previous != null && !previous.sameTarget(next)) {
                 guard.cancel();
             }
-            if (next != null) ensurePeer(next.uid / 100000, backends);
+            if (next != null) ensurePeer(next.uid / 100000, activeBackend());
             for (Peer peer : new ArrayList<>(peers.values())) peer.notifyWindow(next != null && next.uid / 100000 == peer.user ? next : null);
         } catch (Throwable failure) { fail("FP-WINDOW-READ", failure); }
     }
@@ -316,26 +334,12 @@ public final class SystemBootstrap extends Binder {
         return current == null ? -1 : current.revision();
     }
 
-    private ViewDebugChannel.CaptureWindow captureFence(WindowEvents watched, long revision, long generation) {
-        return new ViewDebugChannel.CaptureWindow() {
-            @Override public boolean isCurrent() {
-                return events == watched && !watched.isClosed()
-                        && watched.captureRevision() == revision && targetRevision == generation;
-            }
-
-            @Override public String invalidReason() {
-                if (events != watched || watched.isClosed()) return "OBSERVATION_STOPPED";
-                return watched.captureRevision() != revision ? watched.captureChange() : "TARGET_GENERATION";
-            }
-        };
-    }
-
     private void refreshObservation() {
         if (windows == null || state == RuntimeProtocol.FAILED) return;
         try {
             Map<Integer, Set<String>> enabled = new HashMap<>();
             for (Peer peer : peers.values()) if (state == RuntimeProtocol.ACTIVE && !peer.closed
-                    && peer.pid != -1 && backends == peer.backend && peer.enabled != 0) {
+                    && peer.pid != -1 && activeBackend() == peer.backend && peer.enabled != 0) {
                 Set<String> packages = enabled.get(peer.user);
                 if (packages == null) { packages = new HashSet<>(); enabled.put(peer.user, packages); }
                 packages.addAll(peer.allowed());
@@ -363,11 +367,16 @@ public final class SystemBootstrap extends Binder {
         diagnosticCode = code;
     }
 
-    private synchronized void writeStatus(Parcel reply) {
+    private int stateFor(int backend) {
+        return backend == activeBackend() ? state : RuntimeProtocol.CONFLICT;
+    }
+
+    private synchronized void writeStatus(Parcel reply, int backend) {
+        boolean active = backend == activeBackend();
         reply.writeNoException();
-        reply.writeInt(state);
-        reply.writeInt(biometric != null ? 1 : 0);
-        reply.writeString(diagnosticCode);
+        reply.writeInt(stateFor(backend));
+        reply.writeInt(active && biometric != null ? 1 : 0);
+        reply.writeString(active ? diagnosticCode : "FP-ZYGISK-PRIORITY");
     }
 
     private void fail(String code, Throwable failure) {
@@ -542,20 +551,25 @@ public final class SystemBootstrap extends Binder {
                     pid = Binder.getCallingPid(); enabled = mask;
                     handler.removeCallbacks(connectionTimeout);
                     handler.postDelayed(healthy, 60000);
-                    handler.post(() -> { notifyState(); refreshObservation(); });
+                    handler.post(() -> {
+                        notifyState();
+                        if (activeBackend() == backend) refreshObservation();
+                    });
                 } else {
                     if (pid != Binder.getCallingPid()) throw new SecurityException("Wrong runtime process");
                     switch (code) {
-                        case RuntimeProtocol.STATUS: complete(data); writeStatus(reply); return true;
+                        case RuntimeProtocol.STATUS: complete(data); writeStatus(reply, backend); return true;
                         case RuntimeProtocol.LEGACY_PROMPT:
                             SystemWindowAccess.Window promptTarget = requireTarget(data.readStrongBinder(), data.readLong()); complete(data);
                             reply.writeNoException(); reply.writeInt(biometric != null && biometric.supportsLegacyPrompt(promptTarget.packageName) ? 1 : 0); return true;
                         case RuntimeProtocol.ENABLED:
                             int nextEnabled = data.readInt(); complete(data);
                             if ((nextEnabled & ~PaymentApplications.MASK) != 0) throw new SecurityException("Invalid target mask");
-                            enabled = nextEnabled; handler.post(SystemBootstrap.this::refreshObservation); break;
+                            enabled = nextEnabled;
+                            if (activeBackend() == backend) handler.post(SystemBootstrap.this::refreshObservation);
+                            break;
                         case RuntimeProtocol.AUTHENTICATE:
-                            if (backends != backend || biometric == null) throw new IllegalStateException("Biometric runtime unavailable");
+                            if (activeBackend() != backend || biometric == null) throw new IllegalStateException("Biometric runtime unavailable");
                             long operation = data.readLong(); String title = data.readString(); int presentation = data.readInt(); IBinder callback = data.readStrongBinder(); complete(data);
                             if (callback == null) throw new SecurityException("Authentication callback required");
                             if (presentation < RuntimeProtocol.PROMPT_DIALOG || presentation > RuntimeProtocol.PROMPT_UNDER_DISPLAY
@@ -608,21 +622,13 @@ public final class SystemBootstrap extends Binder {
                             int format = data.readInt();
                             if (format < 0 || format > 1 || format == 0 && ViewDebugChannel.supportedFormat() != ViewDebugChannel.Format.ENCODED)
                                 throw new SecurityException("Unsupported capture format");
-                            WindowEvents captureEvents = events;
-                            if (captureEvents == null) throw new IllegalStateException("Window observation stopped");
-                            long captureRevision = captureEvents.captureRevision();
-                            ViewDebugChannel.CaptureWindow currentWindow = captureFence(captureEvents, captureRevision, captureGeneration);
                             try (ParcelFileDescriptor destination = ParcelFileDescriptor.CREATOR.createFromParcel(data)) {
                                 complete(data);
                                 long identity = Binder.clearCallingIdentity();
                                 try {
-                                    int size = windows.capture(captured, allowed(), channel,
-                                            ViewDebugChannel.Format.values()[format], destination, currentWindow);
-                                    if (!currentWindow.isCurrent()) {
-                                        android.util.Log.w("FingerprintPay", "FP320-CAP-REVISION_CHANGED app=" + captured.packageName
-                                                + " cause=" + currentWindow.invalidReason());
-                                        throw new IllegalStateException("Window changed during capture");
-                                    }
+                                    int size = windows.capture(captured, channel,
+                                            ViewDebugChannel.Format.values()[format], destination);
+                                    validateCapturedTarget(captured, captureGeneration);
                                     reply.writeNoException(); reply.writeInt(size); return true;
                                 } finally { Binder.restoreCallingIdentity(identity); }
                             }
@@ -648,7 +654,7 @@ public final class SystemBootstrap extends Binder {
                             TouchGuard.Session expiring = lease;
                             leaseExpiry = () -> guard.cancel(expiring);
                             handler.postDelayed(leaseExpiry, Math.max(0, until - SystemClock.elapsedRealtime()));
-                            if (closed || backends != backend) { guard.cancel(lease); throw new SecurityException("Runtime changed"); }
+                            if (closed || activeBackend() != backend) { guard.cancel(lease); throw new SecurityException("Runtime changed"); }
                             leaseToken = new Binder(); reply.writeNoException(); reply.writeStrongBinder(leaseToken); return true;
                         case RuntimeProtocol.BEGIN_INPUT:
                             if (leaseToken == null || !leaseToken.equals(data.readStrongBinder()) || lease == null
@@ -680,7 +686,7 @@ public final class SystemBootstrap extends Binder {
                             } else { x = data.readFloat(); y = data.readFloat(); }
                             complete(data);
                             SystemWindowAccess.Window current = target;
-                            if (backends != backend || current == null || current.uid / 100000 != user || !leaseWindow.sameTarget(current)) throw new SecurityException("Input target changed");
+                            if (activeBackend() != backend || current == null || current.uid / 100000 != user || !leaseWindow.sameTarget(current)) throw new SecurityException("Input target changed");
                             remaining--; sequence++;
                             boolean sent = code == RuntimeProtocol.CHARACTER
                                     ? input.character(windows, current, allowed(), guard, lease, keyCode, metaState)
@@ -695,7 +701,7 @@ public final class SystemBootstrap extends Binder {
                                     || data.readInt() != sequence || !guard.valid(lease)) throw new SecurityException("Confirmation unavailable");
                             complete(data);
                             SystemWindowAccess.Window confirmed = target;
-                            if (backends != backend || confirmed == null || confirmed.uid / 100000 != user
+                            if (activeBackend() != backend || confirmed == null || confirmed.uid / 100000 != user
                                     || !leaseWindow.sameTarget(confirmed)) throw new SecurityException("Confirmation target changed");
                             confirmationPending = false; sequence++;
                             boolean confirmedInput = input.confirm(windows, confirmed, allowed(), guard, lease);
@@ -732,26 +738,21 @@ public final class SystemBootstrap extends Binder {
         private boolean captureWeChat(int code, Parcel data, Parcel reply) {
             boolean nativePath = code == RuntimeProtocol.WECHAT_NATIVE_CAPTURE;
             ParcelFileDescriptor destination = null;
+            String path = nativePath ? "NATIVE" : "AUTOFILL";
+            long started = -1;
             try {
                 if (Binder.getCallingUid() != uid || data.dataSize() > 4096) return false;
                 data.enforceInterface(RuntimeProtocol.BRIDGE);
                 IBinder token = data.readStrongBinder();
                 long generation = data.readLong();
                 SystemWindowAccess.Window window;
-                WindowEvents observed;
-                long revision;
-                Set<String> packages;
                 int format = -1;
                 synchronized (this) {
-                    if (closed || Binder.getCallingPid() != pid || backend != RuntimeProtocol.ZYGISK)
+                    if (closed || Binder.getCallingPid() != pid)
                         throw new SecurityException("Parallel capture peer unavailable");
                     window = requireTarget(token, generation);
-                    if (window.displayId != 0 || !WeChatParallelCapture.supports(windows.context(), window.packageName,
-                            window.activity, window.uid)) throw new SecurityException("Parallel capture target unavailable");
-                    observed = events;
-                    if (observed == null || observed.isClosed()) throw new IllegalStateException("Observation stopped");
-                    revision = observed.captureRevision();
-                    packages = allowed();
+                    if (!WeChatParallelCapture.supports(window.packageName))
+                        throw new SecurityException("Parallel capture target unavailable");
                     if (nativePath) {
                         format = data.readInt();
                         if (format < 0 || format > 1 || format == 0 && ViewDebugChannel.supportedFormat() != ViewDebugChannel.Format.ENCODED)
@@ -760,28 +761,21 @@ public final class SystemBootstrap extends Binder {
                     }
                     complete(data);
                 }
-                // Both host requests may wait independently. Revalidate the shared state before replying.
-                ViewDebugChannel.CaptureWindow current = captureFence(observed, revision, generation);
+                // Do not hold the peer lock while the host handles either request.
+                started = SystemClock.elapsedRealtime();
+                android.util.Log.d("FingerprintPay", "FP320-HOST-CAPTURE-START path=" + path
+                        + " elapsedRealtimeMs=" + started);
                 int size = 0;
                 android.os.Bundle structure = null;
                 if (nativePath) {
                     long identity = Binder.clearCallingIdentity();
                     try {
-                        size = windows.capture(window, packages, channel, ViewDebugChannel.Format.values()[format],
-                                destination, current);
+                        size = windows.capture(window, channel, ViewDebugChannel.Format.values()[format], destination);
                     } finally { Binder.restoreCallingIdentity(identity); }
                 } else {
                     structure = WeChatAutofill.capture(windows, window);
                 }
-                synchronized (this) {
-                    if (!current.isCurrent()) {
-                        android.util.Log.i("FingerprintPay", "FP320-CAP-DISCARDED path="
-                                + (nativePath ? "NATIVE" : "AUTOFILL") + " cause=" + current.invalidReason());
-                        throw new IllegalStateException("Window changed during parallel capture");
-                    }
-                    if (closed || requireTarget(token, generation) != window)
-                        throw new IllegalStateException("Window changed during parallel capture");
-                }
+                synchronized (this) { validateCapturedTarget(window, generation); }
                 reply.writeNoException();
                 if (nativePath) reply.writeInt(size);
                 else reply.writeBundle(structure);
@@ -791,6 +785,8 @@ public final class SystemBootstrap extends Binder {
                 return true;
             } finally {
                 if (destination != null) try { destination.close(); } catch (java.io.IOException ignored) { }
+                if (started >= 0) android.util.Log.d("FingerprintPay", "FP320-HOST-CAPTURE-END path=" + path
+                        + " startedAt=" + started + " elapsedMs=" + (SystemClock.elapsedRealtime() - started));
             }
         }
 
@@ -814,7 +810,7 @@ public final class SystemBootstrap extends Binder {
             if (expected == null) { authResult(callback, success, error); return; }
             try {
                 SystemWindowAccess.Window current = target;
-                if (!success || closed || backends != backend || expected != lease || !guard.valid(expected) || current == null
+                if (!success || closed || activeBackend() != backend || expected != lease || !guard.valid(expected) || current == null
                         || SystemClock.elapsedRealtime() >= until)
                     throw new IllegalStateException("Authorization expired");
                 if (usesPaymentDim()) dimmer.authorize(expected);
@@ -830,14 +826,13 @@ public final class SystemBootstrap extends Binder {
                     if (SystemClock.elapsedRealtime() >= until) throw new IllegalStateException("Fingerprint overlay remained visible");
                     handler.postDelayed(() -> completeAuthentication(callback, expected, true, 0, until), 50); return;
                 }
-                long captureRevision = events.captureRevision();
                 long revision = events.revision(), now = SystemClock.elapsedRealtime();
                 if (restoreRevision != revision) { restoreRevision = revision; restoreSince = now; }
                 if (now - restoreSince < 100) {
                     if (now >= until) throw new IllegalStateException("Window restoration expired");
                     handler.postDelayed(() -> completeAuthentication(callback, expected, true, 0, until), 50); return;
                 }
-                guard.resume(expected, revision); processedCaptureRevision = captureRevision; prompt = false; authorized = expected;
+                guard.resume(expected, revision); prompt = false; authorized = expected;
                 authResult(callback, true, 0);
             } catch (Exception failure) {
                 if (success) reportUnavailable("authentication-restoration", failure);
@@ -851,18 +846,29 @@ public final class SystemBootstrap extends Binder {
             return result;
         }
 
+        private void validateCapturedTarget(SystemWindowAccess.Window window, long generation) throws Exception {
+            if (closed || activeBackend() != backend || targetRevision != generation || !window.sameTarget(target)
+                    || !allowed().contains(window.packageName) || !windows.registered(window))
+                throw new IllegalStateException("Payment target left during capture");
+        }
+
         SystemWindowAccess.Window requireTarget(IBinder token, long generation) throws Exception {
             SystemWindowAccess.Window current = target;
-            if (backends != backend || current == null || current.uid / 100000 != user || !current.token.equals(token)
+            if (activeBackend() != backend || current == null || current.uid / 100000 != user || !current.token.equals(token)
                     || targetRevision != generation || !current.sameTarget(windows.paymentWindow(allowed())))
                 throw new SecurityException("Runtime window changed");
             return current;
         }
 
-        void notifyState() { send(RuntimeProtocol.STATE, data -> { data.writeInt(state); data.writeInt(biometric != null ? 1 : 0); }); }
+        void notifyState() {
+            send(RuntimeProtocol.STATE, data -> {
+                data.writeInt(stateFor(backend));
+                data.writeInt(activeBackend() == backend && biometric != null ? 1 : 0);
+            });
+        }
         void notifyWindow(SystemWindowAccess.Window window) {
             if (closed || pid == -1 || worker == null) return;
-            if (window != null && !allowed().contains(window.packageName)) window = null;
+            if (window != null && (activeBackend() != backend || !allowed().contains(window.packageName))) window = null;
             try {
                 for (SystemWindowAccess.Window old : new ArrayList<>(observedWindows.values())) if (!windows.registered(old)) {
                     observedWindows.remove(old.token);
@@ -889,7 +895,7 @@ public final class SystemBootstrap extends Binder {
         }
         void authResult(IBinder callback, boolean success, int error) {
             if (callback == null) return;
-            success = success && !closed && backends == backend;
+            success = success && !closed && activeBackend() == backend;
             Parcel data = Parcel.obtain();
             try { data.writeInterfaceToken(RuntimeProtocol.WORKER); data.writeInt(success ? 1 : 0); data.writeInt(error);
                 callback.transact(RuntimeProtocol.AUTH_RESULT, data, null, IBinder.FLAG_ONEWAY);
@@ -924,7 +930,7 @@ public final class SystemBootstrap extends Binder {
             if (bound) try { windows.context().unbindService(this); } catch (RuntimeException ignored) { }
             long key = (long) backend << 32 | user;
             if (peers.get(key) == this) peers.remove(key);
-            handler.post(SystemBootstrap.this::refreshObservation);
+            if (activeBackend() == backend) handler.post(SystemBootstrap.this::refreshObservation);
             if (!retired && state != RuntimeProtocol.FAILED && (backends & backend) != 0) {
                 RetryBackoff retry = retries.get(key);
                 if (retry == null) { retry = new RetryBackoff(); retries.put(key, retry); }

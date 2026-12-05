@@ -89,7 +89,7 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
                     int next = data.readInt(); boolean available = data.readInt() == 1;
                     if (data.dataAvail() != 0) return false;
                     post(source, caller, () -> {
-                        setState(next, next == RuntimeProtocol.UNSUPPORTED || next == RuntimeProtocol.FAILED
+                        setState(next, next == RuntimeProtocol.UNSUPPORTED || next == RuntimeProtocol.FAILED || next == RuntimeProtocol.CONFLICT
                                 ? readDiagnostic(source, next) : null);
                         enrollmentAvailable = available && next != RuntimeProtocol.CONFLICT && next != RuntimeProtocol.FAILED;
                         if (!enrollmentAvailable) { cancel(); invalidated.run(); }

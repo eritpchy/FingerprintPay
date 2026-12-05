@@ -12,11 +12,13 @@ import android.os.IInterface;
 import android.os.Parcel;
 import android.os.ResultReceiver;
 import android.os.SystemClock;
+import android.service.autofill.FillRequest;
 import android.text.InputType;
 import android.util.Log;
 import android.view.View;
 import android.view.autofill.AutofillValue;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -28,7 +30,7 @@ import java.util.concurrent.TimeoutException;
 
 public final class WeChatAutofill {
     private static final String PACKAGE = WeChatParallelCapture.PACKAGE;
-    private static final String ACTIVITY = WeChatParallelCapture.ACTIVITY;
+    private static final String PAYMENT_ACTIVITY = "com.tencent.mm.framework.app.UIPageFragmentActivity";
     private static final String KEY_PREFIX = "tenpay_keyboard_";
     private static final int BUDGET_MILLIS = 350;
     private static final ThreadPoolExecutor CAPTURE = new ThreadPoolExecutor(0, 1, 10, TimeUnit.SECONDS,
@@ -37,7 +39,6 @@ public final class WeChatAutofill {
     private WeChatAutofill() { }
 
     static Bundle capture(SystemWindowAccess windows, SystemWindowAccess.Window target) throws InterruptedException {
-        if (!target.protectTouch || target.displayId != 0) return null;
         CaptureProgress progress = new CaptureProgress();
         long started = SystemClock.elapsedRealtime();
         long identity = Binder.clearCallingIdentity();
@@ -45,7 +46,7 @@ public final class WeChatAutofill {
         Future<Bundle> snapshot = null;
         try {
             progress.step = "activity-token";
-            IBinder token = windows.focusedActivityToken(target);
+            IBinder token = windows.activityToken(target);
             if (token == null || CAPTURE.getActiveCount() != 0) {
                 logUnavailable(token == null ? "missing-token" : "busy", progress, started);
                 return null;
@@ -106,7 +107,7 @@ public final class WeChatAutofill {
         Object service = manager.getMethod("getService").invoke(null);
         Object callback = oreo ? resultReceiver(receiverType, data) : receiver(receiverType, data);
         return Boolean.TRUE.equals(contract.getMethod("requestAutofillData", receiverType, Bundle.class, IBinder.class, int.class)
-                .invoke(service, callback, Bundle.EMPTY, token, 0));
+                .invoke(service, callback, Bundle.EMPTY, token, FillRequest.FLAG_MANUAL_REQUEST));
     }
 
     private static Object resultReceiver(Class<?> type, CompletableFuture<Bundle> data) throws ReflectiveOperationException {
@@ -127,20 +128,24 @@ public final class WeChatAutofill {
     private static Bundle decode(SystemWindowAccess windows, SystemWindowAccess.Window target, IBinder token,
                                  Bundle extras, CaptureProgress progress) throws ReflectiveOperationException {
         AssistStructure structure = extras == null ? null : extras.getParcelable("structure");
-        if (structure == null || !new ComponentName(PACKAGE, ACTIVITY).equals(structure.getActivityComponent())) return null;
-        Summary summary = new Summary(target.frame());
+        ComponentName activity = target.activity.contains("/") ? ComponentName.unflattenFromString(target.activity)
+                : new ComponentName(PACKAGE, target.activity);
+        if (structure == null || activity == null || !activity.equals(structure.getActivityComponent())) return null;
+        boolean compatibleActivity = PAYMENT_ACTIVITY.equals(activity.getClassName());
+        Summary summary = new Summary(target.frame(), compatibleActivity);
         int windowsCount = structure.getWindowNodeCount();
         if (windowsCount > 16) return null;
         progress.step = "controls";
         for (int i = 0; i < windowsCount; i++) {
             AssistStructure.WindowNode window = structure.getWindowNodeAt(i);
             if (window.getDisplayId() == target.displayId)
-                summary.visit(window.getRootViewNode(), window.getLeft(), window.getTop(), false, false, 0);
+                summary.visit(window.getRootViewNode(), window.getLeft(), window.getTop(), false, false, true, 0);
         }
         Bundle result = summary.result();
         if (result == null) return null;
-        progress.step = "focus-after";
-        return token.equals(windows.focusedActivityToken(target)) ? result : null;
+        progress.step = "activity-after";
+        if (!token.equals(windows.activityToken(target))) return null;
+        return result;
     }
 
     private static IInterface receiver(Class<?> type, CompletableFuture<Bundle> data) {
@@ -170,23 +175,43 @@ public final class WeChatAutofill {
         return callback;
     }
 
+    private static final class PasswordCandidate {
+        final AssistStructure.ViewNode node;
+        final int window;
+
+        PasswordCandidate(AssistStructure.ViewNode node, int window) {
+            this.node = node;
+            this.window = window;
+        }
+    }
+
     private static final class Summary {
         private final Rect frame;
+        private final boolean compatibleActivity;
         private final Rect[] digits = new Rect[10];
         private final boolean[] resources = new boolean[10];
+        private final ArrayList<PasswordCandidate> candidates = new ArrayList<>();
         private Rect keyboard;
-        private String keyboardId, inputId;
-        private int inputLength = -1, visited;
-        private boolean passwordSeen, ambiguous;
+        private String keyboardId;
+        private int window, keyboardWindow;
+        private boolean keyboardUntransformed, keysUntransformed = true;
+        private int visited;
+        private boolean ambiguous;
 
-        Summary(Rect frame) {
+        Summary(Rect frame, boolean compatibleActivity) {
             this.frame = frame;
+            this.compatibleActivity = compatibleActivity;
         }
 
         void visit(AssistStructure.ViewNode node, int left, int top, boolean insideKeyboard,
-                   boolean insidePasswordForm, int depth) {
+                   boolean insidePasswordForm, boolean untransformed, int depth) {
             if (node == null || depth > 64 || ++visited > 8192) throw new IllegalArgumentException("Invalid Autofill tree");
             if (node.getVisibility() != View.VISIBLE) return;
+            if (depth == 0) window++;
+            if (compatibleActivity && untransformed) {
+                android.graphics.Matrix transform = node.getTransformation();
+                untransformed = transform == null || transform.isIdentity();
+            }
             int x = Math.addExact(left, node.getLeft()), y = Math.addExact(top, node.getTop());
             String id = node.getIdEntry();
             String type = node.getClassName();
@@ -195,6 +220,8 @@ public final class WeChatAutofill {
                 if (keyboard != null) ambiguous = true;
                 keyboard = bounds(node, x, y);
                 keyboardId = identity(node);
+                keyboardWindow = window;
+                keyboardUntransformed = untransformed;
                 insideKeyboard = true;
             } else if (insideKeyboard && id != null && id.startsWith(KEY_PREFIX) && id.length() == KEY_PREFIX.length() + 1) {
                 int resourceDigit = id.charAt(KEY_PREFIX.length()) - '0';
@@ -204,38 +231,60 @@ public final class WeChatAutofill {
                     else {
                         resources[resourceDigit] = true;
                         digits[label] = bounds(node, x, y);
+                        keysUntransformed &= untransformed;
                     }
                 }
-            } else if ("pbn".equals(id)) {
-                if (passwordSeen) ambiguous = true;
-                passwordSeen = true;
-                if (insidePasswordForm && type != null && (type.endsWith(".TenpaySecureEditText")
-                        || "android.widget.EditText".equals(type) && passwordType(node.getInputType()))) {
-                    inputId = identity(node);
-                    AutofillValue value = node.getAutofillValue();
-                    if (value != null && value.isText()) inputLength = value.getTextValue().length();
-                }
+            } else if (!insideKeyboard && node.isEnabled() && !node.isAssistBlocked()) {
+                recordPasswordCandidate(node, type, insidePasswordForm);
             }
             int childLeft = Math.subtractExact(x, node.getScrollX()), childTop = Math.subtractExact(y, node.getScrollY());
             for (int i = 0; i < node.getChildCount(); i++)
-                visit(node.getChildAt(i), childLeft, childTop, insideKeyboard, insidePasswordForm, depth + 1);
+                visit(node.getChildAt(i), childLeft, childTop, insideKeyboard, insidePasswordForm, untransformed, depth + 1);
+        }
+
+        private void recordPasswordCandidate(AssistStructure.ViewNode node, String type, boolean insidePasswordForm) {
+            int inputType = node.getInputType();
+            boolean editText = "android.widget.EditText".equals(type) && passwordType(inputType);
+            boolean nativeForm = insidePasswordForm && (editText
+                    || type != null && type.endsWith(".TenpaySecureEditText"));
+            boolean autofillField = compatibleActivity && editText && node.getAutofillType() == View.AUTOFILL_TYPE_TEXT;
+            if (nativeForm || autofillField)
+                candidates.add(new PasswordCandidate(node, window));
+        }
+
+        private PasswordCandidate selectPasswordCandidate() {
+            for (PasswordCandidate candidate : candidates) {
+                if (candidate.window == keyboardWindow && candidate.node.getAutofillId() != null) return candidate;
+            }
+            return null;
         }
 
         Bundle result() {
-            if (ambiguous || keyboard == null || keyboard.isEmpty() || !frame.contains(keyboard)
-                    || keyboardId == null || inputId == null || inputLength < 0 || inputLength > 6) return null;
+            if (ambiguous || keyboard == null || keyboard.isEmpty() || !frame.contains(keyboard) || keyboardId == null)
+                return null;
             Bundle result = new Bundle();
-            result.putString("keyboardId", keyboardId);
-            result.putParcelable("keyboard", keyboard);
-            result.putString("inputId", inputId);
-            result.putInt("length", inputLength);
             for (int i = 0; i < digits.length; i++) {
                 Rect digit = digits[i];
                 if (digit == null || digit.isEmpty() || !keyboard.contains(digit)) return null;
                 for (int j = 0; j < i; j++) if (Rect.intersects(digit, digits[j])) return null;
                 result.putParcelable(Integer.toString(i), digit);
             }
+            if (!keyboardUntransformed || !keysUntransformed) return null;
+            PasswordCandidate selected = selectPasswordCandidate();
+            if (selected == null) return null;
+            String inputId = identity(selected.node);
+            int inputLength = textLength(selected.node);
+            if (inputId == null || inputLength < 0 || inputLength > 6) return null;
+            result.putString("keyboardId", keyboardId);
+            result.putParcelable("keyboard", keyboard);
+            result.putString("inputId", inputId);
+            result.putInt("length", inputLength);
             return result;
+        }
+
+        private static int textLength(AssistStructure.ViewNode node) {
+            AutofillValue value = node.getAutofillValue();
+            return value != null && value.isText() ? value.getTextValue().length() : -1;
         }
 
         private static int digitLabel(AssistStructure.ViewNode node, int depth) {
@@ -262,7 +311,8 @@ public final class WeChatAutofill {
         private static boolean passwordType(int inputType) {
             int type = inputType & (InputType.TYPE_MASK_CLASS | InputType.TYPE_MASK_VARIATION);
             return type == (InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD)
-                    || type == (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                    || type == (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
+                    || type == InputType.TYPE_TEXT_VARIATION_PASSWORD;
         }
 
         private static Rect bounds(AssistStructure.ViewNode node, int x, int y) {

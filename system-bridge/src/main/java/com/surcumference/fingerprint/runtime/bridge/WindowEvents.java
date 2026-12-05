@@ -15,12 +15,10 @@ public final class WindowEvents implements AutoCloseable {
     static final class Topology {
         final Object focus;
         final Object visible;
-        final Object captureWindows;
 
-        Topology(Object focus, Object visible, Object captureWindows) {
+        Topology(Object focus, Object visible) {
             this.focus = focus;
             this.visible = visible;
-            this.captureWindows = captureWindows;
         }
     }
     private final Object service;
@@ -28,8 +26,7 @@ public final class WindowEvents implements AutoCloseable {
     private final Observer observer;
     private final State state;
     private Topology previousState;
-    private final AtomicLong revision = new AtomicLong(1), captureRevision = new AtomicLong(1);
-    private volatile String captureChange = "WINDOW_EVENT";
+    private final AtomicLong revision = new AtomicLong(1);
     private final AtomicBoolean pending = new AtomicBoolean(), closed = new AtomicBoolean();
     private Object windows, focus;
     private Class<?> windowType, focusType;
@@ -63,8 +60,6 @@ public final class WindowEvents implements AutoCloseable {
     }
 
     public long revision() { return revision.get(); }
-    long captureRevision() { return captureRevision.get(); }
-    String captureChange() { return captureChange; }
     public boolean isClosed() { return closed.get(); }
 
     private Object listener(Class<?> type) {
@@ -77,16 +72,10 @@ public final class WindowEvents implements AutoCloseable {
             if (!closed.get()) {
                 try {
                     synchronized (this) {
-                        if (state == null) captureRevision.incrementAndGet();
-                        else {
+                        if (state != null) {
                             Topology current = state.capture();
-                            boolean sameFocus = current.focus.equals(previousState.focus);
-                            boolean sameCapture = sameFocus && current.captureWindows.equals(previousState.captureWindows);
-                            if (sameCapture && current.visible.equals(previousState.visible)) return null;
-                            if (!sameCapture) {
-                                captureChange = sameFocus ? "CAPTURE_TOPOLOGY" : "FOCUS_CHANGED";
-                                captureRevision.incrementAndGet();
-                            }
+                            if (current.focus.equals(previousState.focus) && current.visible.equals(previousState.visible))
+                                return null;
                             previousState = current;
                         }
                         revision.incrementAndGet();
@@ -117,7 +106,6 @@ public final class WindowEvents implements AutoCloseable {
 
     @Override public void close() {
         if (!closed.compareAndSet(false, true)) return;
-        captureRevision.incrementAndGet();
         revision.incrementAndGet();
         handler.removeCallbacks(delivery);
         if (focus != null) try {

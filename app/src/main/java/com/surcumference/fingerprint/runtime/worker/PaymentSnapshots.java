@@ -6,7 +6,6 @@ import android.os.Bundle;
 import android.os.IBinder;
 import android.os.SystemClock;
 import android.util.Log;
-import com.surcumference.fingerprint.runtime.bridge.RuntimeProtocol;
 import com.surcumference.fingerprint.runtime.bridge.WeChatParallelCapture;
 import com.surcumference.fingerprint.runtime.core.*;
 import java.io.IOException;
@@ -15,7 +14,8 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -43,6 +43,7 @@ final class PaymentSnapshots implements AutoCloseable {
     private String reportedRouteReason;
     private CapturePath parallelPath;
     private ThreadPoolExecutor parallelPool;
+    private long captureAttempt;
     private PaymentPresentation presentation, paymentPresentation;
     private Set<String> inputs = Collections.emptySet(), selectors = Collections.emptySet();
     org.json.JSONObject status() throws org.json.JSONException {
@@ -87,18 +88,51 @@ final class PaymentSnapshots implements AutoCloseable {
     }
 
     Probe probe(WorkerBridge.Target target, long credentialVersion) throws Exception {
+        if (!WeChatParallelCapture.supports(target.identity.packageName)) return probeNative(target, credentialVersion, false);
+        long started = SystemClock.elapsedRealtime();
+        long attempt = ++captureAttempt;
+        PaymentSnapshots nativeCapture = fork();
+        nativeCapture.appVersion = appVersion;
+        nativeCapture.presentation = presentation;
+        nativeCapture.paymentPresentation = paymentPresentation;
+        nativeCapture.selectors = selectors;
+        PaymentSnapshots fast = fork();
+        long version = appVersion;
+        Future<Probe> original = parallelPool().submit(() -> {
+            long began = SystemClock.elapsedRealtime();
+            logPathStart(attempt, CapturePath.NATIVE, began);
+            Probe result = null;
+            try { return result = nativeCapture.probeNative(target, credentialVersion, true); }
+            finally { logPathEnd(attempt, CapturePath.NATIVE, began, result != null && result.payment); }
+        });
+        Future<CaptureResult> af = parallelPool().submit(() ->
+                captureCandidate(fast, target, version, credentialVersion, false, CapturePath.AUTOFILL, attempt));
+        boolean autofillPresentation = parallelPath == CapturePath.AUTOFILL && target.identity.equals(parallelWindow);
+        if (autofillPresentation) {
+            CaptureResult result = af.get();
+            if (result != null && isCurrent(target, result.snapshot)) {
+                binaryMillis = probeMillis = SystemClock.elapsedRealtime() - started;
+                selectorMillis = 0;
+                return new Probe(fast.presentation, false, true, result.snapshot);
+            }
+        }
+        Probe result = original.get();
+        probeMillis = nativeCapture.probeMillis;
+        binaryMillis = nativeCapture.binaryMillis;
+        selectorMillis = nativeCapture.selectorMillis;
+        selectors = nativeCapture.selectors;
+        if (autofillPresentation && result.payment && !result.selecting)
+            return new Probe(paymentPresentation, false, true);
+        presentation = result.presentation;
+        return result;
+    }
+
+    private Probe probeNative(WorkerBridge.Target target, long credentialVersion, boolean parallel) throws Exception {
         long started = SystemClock.elapsedRealtime(); selectorMillis = 0;
         byte[] encoded = null, text = null;
         try {
-            if (parallelPath == CapturePath.AUTOFILL && parallelWindow.sameWindow(target.identity)) {
-                PaymentSnapshot fast = autofill(target, credentialVersion);
-                if (fast != null) {
-                    binaryMillis = SystemClock.elapsedRealtime() - started;
-                    return new Probe(presentation, false, true, fast);
-                }
-            }
             int format = jdTextSnapshot(target) ? 1 : target.format;
-            encoded = capture.read(target, format);
+            encoded = capture.read(target, format, parallel);
             long snapshotAt = captureTimestamp(format, started);
             ViewTree tree;
             try {
@@ -118,7 +152,7 @@ final class PaymentSnapshots implements AutoCloseable {
                     && accessibilityWindow.sameWindow(target.identity)) selectors = Collections.emptySet();
             else if (candidate != null && !current.sameStructure(presentation)) {
                 long labelsStarted = SystemClock.elapsedRealtime();
-                text = format == 1 ? encoded : capture.read(target, 1);
+                text = format == 1 ? encoded : capture.read(target, 1, parallel);
                 selectors = current.selectors(text);
                 selectorMillis = SystemClock.elapsedRealtime() - labelsStarted;
             }
@@ -135,7 +169,7 @@ final class PaymentSnapshots implements AutoCloseable {
     }
 
     private static long captureTimestamp(int format, long started) {
-        // Text exports stream the hierarchy. The bridge validates focus and revision again when the stream completes.
+        // A streamed text snapshot is available only after the complete export arrives.
         return format == 1 ? SystemClock.elapsedRealtime() : started;
     }
 
@@ -150,27 +184,25 @@ final class PaymentSnapshots implements AutoCloseable {
 
     PaymentSnapshot read(WorkerBridge.Target target, long appVersion, long credentialVersion, boolean confirming) throws Exception {
         if ("com.tencent.mm".equals(target.identity.packageName)) {
-            String reason = parallelRouteReason(target, appVersion, credentialVersion);
+            boolean parallel = WeChatParallelCapture.supports(target.identity.packageName);
+            String reason = parallel ? "PLATFORM_AVAILABLE" : "SDK";
             if (!target.identity.sameWindow(reportedRouteWindow) || !reason.equals(reportedRouteReason)) {
                 reportedRouteWindow = target.identity;
                 reportedRouteReason = reason;
                 Log.i("FingerprintPay", "FP320-CAPTURE-ROUTE app=com.tencent.mm versionCode=" + appVersion
                         + " sdk=" + android.os.Build.VERSION.SDK_INT + " path="
-                        + ("ELIGIBLE".equals(reason) ? "PARALLEL" : "NATIVE") + " reason=" + reason);
+                        + (parallel ? "PARALLEL" : "NATIVE") + " reason=" + reason);
             }
-            if ("ELIGIBLE".equals(reason)) return readParallel(target, appVersion, credentialVersion, confirming);
+            if (parallel) return readParallel(target, appVersion, credentialVersion, confirming);
         }
         return readNative(target, appVersion, credentialVersion, confirming, false);
     }
 
-    private String parallelRouteReason(WorkerBridge.Target target, long appVersion, long credentialVersion) {
-        if (android.os.Build.VERSION.SDK_INT < 26) return "SDK";
-        if (appVersion != WeChatParallelCapture.VERSION) return "APP_VERSION";
-        if (bridge.backend() != RuntimeProtocol.ZYGISK) return "BACKEND";
-        if (target.identity.displayId != 0 || target.frame.height() <= target.frame.width()) return "WINDOW_MODE";
-        if (credentialVersion == 0) return "NO_CREDENTIAL";
-        return WeChatParallelCapture.supports(context, target.identity.packageName, target.activity, target.identity.uid)
-                ? "ELIGIBLE" : "HOST_OR_ACTIVITY";
+    boolean resetParallelPath(WorkerBridge.Target target) {
+        if (!WeChatParallelCapture.supports(target.identity.packageName)) return false;
+        parallelWindow = null;
+        parallelPath = null;
+        return true;
     }
 
     private PaymentSnapshot readNative(WorkerBridge.Target target, long appVersion, long credentialVersion,
@@ -293,9 +325,11 @@ final class PaymentSnapshots implements AutoCloseable {
     }
 
     private CaptureResult captureCandidate(PaymentSnapshots branch, WorkerBridge.Target target, long version,
-                                           long credentialVersion, boolean confirming, CapturePath path) throws InterruptedException {
+                                           long credentialVersion, boolean confirming, CapturePath path, long attempt) throws Exception {
+        long started = SystemClock.elapsedRealtime();
+        logPathStart(attempt, path, started);
+        boolean valid = false;
         try {
-            long started = SystemClock.elapsedRealtime();
             PaymentSnapshot snapshot;
             if (path == CapturePath.NATIVE) {
                 snapshot = branch.readNative(target, version, credentialVersion, confirming, true);
@@ -303,14 +337,23 @@ final class PaymentSnapshots implements AutoCloseable {
                 snapshot = branch.autofill(target, credentialVersion);
                 branch.captureMillis = SystemClock.elapsedRealtime() - started;
             }
-            if (snapshot == null || snapshot.keys.size() != 10 || snapshot.credentialVersion != credentialVersion
-                    || !snapshot.window.equals(target.identity) || !isCurrent(target, snapshot)) return null;
-            return new CaptureResult(branch, snapshot, path);
-        } catch (InterruptedException interrupted) {
-            throw interrupted;
-        } catch (Exception unavailable) {
-            return null;
+            valid = snapshot != null && (credentialVersion == 0 || snapshot.keys.size() == 10)
+                    && snapshot.credentialVersion == credentialVersion && snapshot.window.equals(target.identity)
+                    && isCurrent(target, snapshot);
+            return valid ? new CaptureResult(branch, snapshot, path) : null;
+        } finally {
+            logPathEnd(attempt, path, started, valid);
         }
+    }
+
+    private static void logPathStart(long attempt, CapturePath path, long started) {
+        Log.i("FingerprintPay", "FP320-PARALLEL-START attempt=" + attempt + " path=" + path
+                + " elapsedRealtimeMs=" + started);
+    }
+
+    private static void logPathEnd(long attempt, CapturePath path, long started, boolean valid) {
+        Log.i("FingerprintPay", "FP320-PARALLEL-END attempt=" + attempt + " path=" + path
+                + " elapsedMs=" + (SystemClock.elapsedRealtime() - started) + " valid=" + valid);
     }
 
     private boolean isCurrent(WorkerBridge.Target target, PaymentSnapshot snapshot) {
@@ -322,11 +365,9 @@ final class PaymentSnapshots implements AutoCloseable {
     private PaymentSnapshot readParallel(WorkerBridge.Target target, long version, long credentialVersion,
                                          boolean confirming) throws Exception {
         long started = SystemClock.elapsedRealtime();
-        boolean pinned = parallelWindow != null && parallelWindow.sameWindow(target.identity);
-        // Keep the snapshot identity stable for the rest of the same payment window.
-        CaptureResult result = pinned
-                ? captureCandidate(fork(), target, version, credentialVersion, confirming, parallelPath)
-                : race(target, version, credentialVersion, confirming);
+        boolean pinned = target.identity.equals(parallelWindow);
+        // Before password delivery, validate the same provider's control identities.
+        CaptureResult result = race(target, version, credentialVersion, confirming, pinned ? parallelPath : null);
         if (result == null || !isCurrent(target, result.snapshot)) return null;
 
         parallelWindow = target.identity;
@@ -351,32 +392,41 @@ final class PaymentSnapshots implements AutoCloseable {
         return result.snapshot;
     }
 
-    private CaptureResult race(WorkerBridge.Target target, long version, long credentialVersion, boolean confirming)
-            throws Exception {
-        if (parallelPool == null) parallelPool = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(2), work -> {
+    private ThreadPoolExecutor parallelPool() {
+        if (parallelPool == null) parallelPool = new ThreadPoolExecutor(0, 4, 30, TimeUnit.SECONDS,
+                new SynchronousQueue<>(), work -> {
                     Thread thread = new Thread(work, "FingerprintPay-parallel-capture");
                     thread.setDaemon(true);
                     return thread;
                 });
-        ExecutorCompletionService<CaptureResult> completion = new ExecutorCompletionService<>(parallelPool);
+        return parallelPool;
+    }
+
+    private CaptureResult race(WorkerBridge.Target target, long version, long credentialVersion, boolean confirming,
+                               CapturePath required) throws Exception {
+        long attempt = ++captureAttempt;
+        ExecutorCompletionService<CaptureResult> completion = new ExecutorCompletionService<>(parallelPool());
         PaymentSnapshots fast = fork(), nativeCapture = fork();
+        // Let a started export drain within its bridge deadline so a fast result cannot truncate it.
+        Future<CaptureResult> original = completion.submit(() ->
+                captureCandidate(nativeCapture, target, version, credentialVersion, confirming, CapturePath.NATIVE, attempt));
         Future<CaptureResult> af = completion.submit(() ->
-                captureCandidate(fast, target, version, credentialVersion, confirming, CapturePath.AUTOFILL));
-        Future<CaptureResult> original = null;
-        try {
-            original = completion.submit(() ->
-                    captureCandidate(nativeCapture, target, version, credentialVersion, confirming, CapturePath.NATIVE));
-            for (int i = 0; i < 2; i++) {
-                // The native bridge already bounds its reads. A slow text export can still win after Autofill fails.
-                CaptureResult candidate = completion.take().get();
+                captureCandidate(fast, target, version, credentialVersion, confirming, CapturePath.AUTOFILL, attempt));
+        Future<CaptureResult> expected = required == CapturePath.AUTOFILL ? af : original;
+        ExecutionException nativeFailure = null;
+        for (int i = 0; i < 2; i++) {
+            Future<CaptureResult> finished = completion.take();
+            if (required != null && finished != expected) continue;
+            try {
+                CaptureResult candidate = finished.get();
                 if (candidate != null && isCurrent(target, candidate.snapshot)) return candidate;
+            } catch (ExecutionException unavailable) {
+                if (finished == original) nativeFailure = unavailable;
             }
-            return null;
-        } finally {
-            af.cancel(true);
-            if (original != null) original.cancel(true);
+            if (required != null) break;
         }
+        if (nativeFailure != null) throw nativeFailure;
+        return null;
     }
 
     private PaymentSnapshot autofill(WorkerBridge.Target target, long credentialVersion) {

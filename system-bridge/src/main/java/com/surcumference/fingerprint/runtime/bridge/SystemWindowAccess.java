@@ -6,7 +6,6 @@ import android.os.IBinder;
 import android.os.Handler;
 import android.os.IInterface;
 import android.os.ParcelFileDescriptor;
-import android.os.SystemClock;
 import android.view.WindowManager;
 import java.util.Arrays;
 import java.util.Collections;
@@ -18,14 +17,6 @@ public final class SystemWindowAccess {
     private final Object service, lock;
     private final Context context;
     private final int systemUiAppId;
-    private static final class CaptureRejected extends IllegalStateException {
-        final String reason;
-
-        CaptureRejected(String message, String reason) {
-            super(message);
-            this.reason = reason;
-        }
-    }
     private volatile java.util.Map<Integer, Set<String>> enabledUsers = java.util.Collections.emptyMap();
 
     void enabled(java.util.Map<Integer, Set<String>> users) {
@@ -295,11 +286,15 @@ public final class SystemWindowAccess {
     private Object paymentStateLocked() throws ReflectiveOperationException {
         Object focus = focusedStateLocked();
         int sdk = android.os.Build.VERSION.SDK_INT;
-        if (focus == null || sdk < 26 || sdk >= 28) return focus;
-        WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(focus, "mAttrs");
-        if (attrs.type < WindowManager.LayoutParams.FIRST_SYSTEM_WINDOW) return focus;
+        if (sdk < 26) return focus;
+        if (focus != null) {
+            WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(focus, "mAttrs");
+            if (attrs.type < WindowManager.LayoutParams.FIRST_SYSTEM_WINDOW) return focus;
+        }
         try {
-            Object app = Reflection.field(service, "mFocusedApp");
+            Object owner = sdk < 29 ? service : focusedDisplayLocked();
+            if (owner == null) return focus;
+            Object app = Reflection.field(owner, "mFocusedApp");
             return app == null ? null : Reflection.call(app, "findMainWindow");
         } catch (NoSuchFieldException | NoSuchMethodException unavailable) { return focus; }
     }
@@ -313,12 +308,10 @@ public final class SystemWindowAccess {
             WindowManager.LayoutParams focusAttrs = focus == null ? null : (WindowManager.LayoutParams) Reflection.field(focus, "mAttrs");
             Object focusState = Arrays.asList(id, focused);
             if (focusAttrs == null || !enabled(ownerUid(focus), focusAttrs.packageName))
-                return new WindowEvents.Topology(focusState, Collections.emptyMap(), Collections.emptyMap());
+                return new WindowEvents.Topology(focusState, Collections.emptyMap());
             java.util.Map<?, ?> all = (java.util.Map<?, ?>) Reflection.field(service, "mWindowMap");
             if (all.size() > 2048) throw new IllegalStateException("Window metadata exceeds limit");
             java.util.Map<IBinder, Object> visible = new java.util.HashMap<>();
-            boolean absoluteLayers = android.os.Build.VERSION.SDK_INT < 28;
-            java.util.Map<IBinder, Object> captureWindows = absoluteLayers ? new java.util.HashMap<>() : visible;
             for (Object window : all.values()) {
                 if (((Number) Reflection.call(window, "getDisplayId")).intValue() != id) continue;
                 if (!visible(window)) continue;
@@ -329,9 +322,8 @@ public final class SystemWindowAccess {
                 Object attributes = Arrays.asList(new Rect(frame), attrs.flags, Reflection.field(attrs, "privateFlags"),
                         attrs.type, attrs.alpha, attrs.dimAmount);
                 visible.put(token, Arrays.asList(attributes, layer));
-                if (absoluteLayers && window == focus) captureWindows.put(token, attributes);
             }
-            return new WindowEvents.Topology(focusState, visible, captureWindows);
+            return new WindowEvents.Topology(focusState, visible);
         }
     }
 
@@ -343,14 +335,6 @@ public final class SystemWindowAccess {
     private static boolean visible(Object window) throws ReflectiveOperationException {
         try { return Boolean.TRUE.equals(Reflection.call(window, "isVisible")); }
         catch (NoSuchMethodException legacy) { return Boolean.TRUE.equals(Reflection.call(window, "isVisibleLw")); }
-    }
-
-    private void requireLegacyPaymentWindow(Window target) throws ReflectiveOperationException {
-        Object focus = paymentStateLocked();
-        if (focus == null || !target.token.equals(((IInterface) Reflection.field(focus, "mClient")).asBinder()))
-            throw new CaptureRejected("Payment focus changed", "FOCUS_CHANGED");
-        if (!target.frame.equals(windowFrame(focus)))
-            throw new CaptureRejected("Payment bounds changed", "BOUNDS_CHANGED");
     }
 
     static final class DimTarget {
@@ -387,9 +371,10 @@ public final class SystemWindowAccess {
 
     public Context context() { return context; }
 
-    IBinder focusedActivityToken(Window expected) throws ReflectiveOperationException {
+    IBinder activityToken(Window expected) throws ReflectiveOperationException {
         synchronized (lock) {
-            Object state = paymentStateLocked();
+            java.util.Map<?, ?> map = (java.util.Map<?, ?>) Reflection.field(service, "mWindowMap");
+            Object state = map.get(expected.token);
             if (state == null || ownerUid(state) != expected.uid) return null;
             IInterface client = (IInterface) Reflection.field(state, "mClient");
             if (client == null || !expected.token.equals(client.asBinder())) return null;
@@ -402,46 +387,11 @@ public final class SystemWindowAccess {
         }
     }
 
-    public int capture(Window target, Set<String> enabled, ViewDebugChannel channel, ViewDebugChannel.Format format,
-                       ParcelFileDescriptor destination, ViewDebugChannel.CaptureWindow window)
-            throws Exception {
-        if (target == null || !target.sameTarget(paymentWindow(enabled))) {
-            android.util.Log.w("FingerprintPay", "FP320-CAP-FOCUS_BEFORE");
-            throw new IllegalStateException("Window changed");
-        }
-        ViewDebugChannel.CaptureWindow current = android.os.Build.VERSION.SDK_INT < 28
-                ? liveCaptureWindow(target, window) : window;
-        int bytes = channel.transfer(target.client, format, destination, current);
-        if (!target.sameTarget(paymentWindow(enabled))) {
-            android.util.Log.w("FingerprintPay", "FP320-CAP-FOCUS_AFTER app=" + target.packageName);
-            throw new IllegalStateException("Window changed during capture");
-        }
+    int capture(Window target, ViewDebugChannel channel, ViewDebugChannel.Format format,
+                ParcelFileDescriptor destination) throws Exception {
+        if (!registered(target)) throw new IllegalStateException("Capture window closed");
+        int bytes = channel.transfer(target.client, format, destination);
+        if (!registered(target)) throw new IllegalStateException("Capture window closed");
         return bytes;
     }
-
-    private ViewDebugChannel.CaptureWindow liveCaptureWindow(Window target, ViewDebugChannel.CaptureWindow window) {
-        return new ViewDebugChannel.CaptureWindow() {
-            private long nextCheck;
-            private String invalidation;
-
-            @Override public boolean isCurrent() {
-                if (!window.isCurrent()) return false;
-                long now = SystemClock.elapsedRealtime();
-                if (now < nextCheck) return true;
-                nextCheck = now + 100;
-                try {
-                    synchronized (lock) { requireLegacyPaymentWindow(target); }
-                    return true;
-                }
-                catch (CaptureRejected unavailable) { invalidation = unavailable.reason; }
-                catch (ReflectiveOperationException | IllegalStateException unavailable) { invalidation = "WINDOW_METADATA"; }
-                return false;
-            }
-
-            @Override public String invalidReason() {
-                return invalidation == null ? window.invalidReason() : invalidation;
-            }
-        };
-    }
-
 }

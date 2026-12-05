@@ -4,7 +4,7 @@ import java.util.Arrays;
 
 public final class PaymentSessionEngine {
     // Session timestamps use elapsed realtime so device sleep cannot extend an authorization.
-    public enum State { OBSERVING, STABILIZING, AUTHENTICATING, AUTHORIZED, INPUTTING, CONFIRMING,
+    public enum State { OBSERVING, AUTHENTICATING, AUTHORIZED, INPUTTING, CONFIRMING,
         COMPLETE, CANCELLED, INVALIDATED, FAILED, CREDENTIAL_REQUIRED }
     public enum Reason { NONE, USER_CANCEL, USER_INPUT, WINDOW_CHANGED, LOCKED, USER_CHANGED,
         PAYMENT_METHOD_CHANGED, CREDENTIAL_CHANGED, SERVICE_DIED, CONFLICT, FILTER_CHANGED,
@@ -80,11 +80,6 @@ public final class PaymentSessionEngine {
             invalidate(Reason.INVALID_SNAPSHOT); return null;
         }
         episodeOpen = true;
-        if (stable == null || !stable.stableWith(snapshot)) {
-            stable = snapshot; state = State.STABILIZING; return null;
-        }
-        if (snapshot.capturedAt <= stable.capturedAt || snapshot.capturedAt - stable.capturedAt < SAMPLE_INTERVAL_MS)
-            return null;
         stable = snapshot;
         if (snapshot.credentialVersion == 0) {
             state = State.CREDENTIAL_REQUIRED; reason = Reason.MISSING_CREDENTIAL; return null;

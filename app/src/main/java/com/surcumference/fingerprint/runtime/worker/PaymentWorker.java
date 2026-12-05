@@ -157,8 +157,8 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         if (episode.ended && !probe.selecting && probe.payment) {
             episodes.remove(target.token); active = null;
             sampling = true; handler.removeCallbacks(watch);
-            if (probe.snapshot != null) observation.paymentReturned(probe.snapshot);
-            else observation.windowChanged(target.identity);
+            if (snapshots.resetParallelPath(target) || probe.snapshot == null) observation.windowChanged(target.identity);
+            else observation.paymentReturned(probe.snapshot);
         }
     }
 
@@ -254,9 +254,9 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             scheduleWatch();
             return false;
         }
-        sampling = episode.engine.state() == PaymentSessionEngine.State.STABILIZING;
-        if (!sampling) scheduleWatch();
-        return sampling;
+        sampling = false;
+        scheduleWatch();
+        return false;
     }
 
 
@@ -404,10 +404,6 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         if (reason != PaymentSessionEngine.Reason.WINDOW_CHANGED || active == null || target == null
                 || active.engine.state() != PaymentSessionEngine.State.CREDENTIAL_REQUIRED
                 || !active.target.identity.sameWindow(target.identity)) cancelNotice();
-        if (active != null && reason == PaymentSessionEngine.Reason.WINDOW_CHANGED
-                && active.engine.state() == PaymentSessionEngine.State.STABILIZING) {
-            episodes.remove(active.target.token); active = null;
-        }
         if (active != null) active.engine.invalidate(reason);
         InputController previous = input; input = null;
         if (previous != null) previous.close();
