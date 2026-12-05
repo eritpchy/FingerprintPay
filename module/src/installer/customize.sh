@@ -58,4 +58,7 @@ for base in /data/adb/modules /data/adb/modules_update; do
     if [ -d "$old" ] && [ ! -L "$old" ]; then touch "$old/disable"; fi
   done
 done
-ui_print '- 安装完成，重启后启用。请在模块 WebUI 或 APK 内嵌 WebUI 录入密码。'
+if pm uninstall com.surcumference.fingerprintpay >/dev/null 2>&1; then
+  ui_print '- 已卸载指纹支付 APK'
+fi
+ui_print '- 安装完成，重启后启用。请在模块 WebUI 录入密码。'
