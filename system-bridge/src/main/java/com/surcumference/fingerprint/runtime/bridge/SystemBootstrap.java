@@ -27,6 +27,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class SystemBootstrap extends Binder {
     private static final String SHARED = "fingerprintpay.runtime.system.v1";
@@ -499,6 +500,7 @@ public final class SystemBootstrap extends Binder {
         boolean windowDelivered;
         long deliveredGeneration;
         SystemWindowAccess.Window lastWindow;
+        final AtomicReference<WeChatAutofill.Capture> autofillCapture = new AtomicReference<>();
         Peer(int user, int backend) {
             this.user = user; this.backend = backend;
             healthy = () -> {
@@ -738,6 +740,7 @@ public final class SystemBootstrap extends Binder {
         private boolean captureWeChat(int code, Parcel data, Parcel reply) {
             boolean nativePath = code == RuntimeProtocol.WECHAT_NATIVE_CAPTURE;
             ParcelFileDescriptor destination = null;
+            WeChatAutofill.Capture autofillRequest = null;
             String path = nativePath ? "NATIVE" : "AUTOFILL";
             long started = -1;
             try {
@@ -760,6 +763,13 @@ public final class SystemBootstrap extends Binder {
                         destination = ParcelFileDescriptor.CREATOR.createFromParcel(data);
                     }
                     complete(data);
+                    if (!nativePath) {
+                        autofillRequest = new WeChatAutofill.Capture(windows, window, generation);
+                        if (!autofillCapture.compareAndSet(null, autofillRequest))
+                            throw new IllegalStateException("Autofill capture already pending");
+                        if (closed || activeBackend() != backend || targetRevision != generation
+                                || !window.sameTarget(target)) autofillRequest.cancel();
+                    }
                 }
                 // Do not hold the peer lock while the host handles either request.
                 started = SystemClock.elapsedRealtime();
@@ -773,7 +783,7 @@ public final class SystemBootstrap extends Binder {
                         size = windows.capture(window, channel, ViewDebugChannel.Format.values()[format], destination);
                     } finally { Binder.restoreCallingIdentity(identity); }
                 } else {
-                    structure = WeChatAutofill.capture(windows, window);
+                    structure = autofillRequest.await();
                 }
                 synchronized (this) { validateCapturedTarget(window, generation); }
                 reply.writeNoException();
@@ -784,6 +794,7 @@ public final class SystemBootstrap extends Binder {
                 if (reply != null) reply.writeException(new IllegalStateException("Parallel capture unavailable"));
                 return true;
             } finally {
+                if (autofillRequest != null) autofillCapture.compareAndSet(autofillRequest, null);
                 if (destination != null) try { destination.close(); } catch (java.io.IOException ignored) { }
                 if (started >= 0) android.util.Log.d("FingerprintPay", "FP320-HOST-CAPTURE-END path=" + path
                         + " startedAt=" + started + " elapsedMs=" + (SystemClock.elapsedRealtime() - started));
@@ -869,6 +880,7 @@ public final class SystemBootstrap extends Binder {
         void notifyWindow(SystemWindowAccess.Window window) {
             if (closed || pid == -1 || worker == null) return;
             if (window != null && (activeBackend() != backend || !allowed().contains(window.packageName))) window = null;
+            cancelStaleAutofill(window, targetRevision);
             try {
                 for (SystemWindowAccess.Window old : new ArrayList<>(observedWindows.values())) if (!windows.registered(old)) {
                     observedWindows.remove(old.token);
@@ -912,6 +924,7 @@ public final class SystemBootstrap extends Binder {
             if (android.os.Looper.myLooper() != handler.getLooper()) { handler.post(this::close); return; }
             if (closed) return;
             closed = true;
+            cancelStaleAutofill(null, targetRevision);
             if (worker != null) {
                 Parcel notice = Parcel.obtain();
                 try { notice.writeInterfaceToken(RuntimeProtocol.WORKER); notice.writeStrongBinder(this);
@@ -938,6 +951,14 @@ public final class SystemBootstrap extends Binder {
             } else {
                 Runnable pending = reconnects.remove(key);
                 if (pending != null) handler.removeCallbacks(pending);
+            }
+        }
+
+        private void cancelStaleAutofill(SystemWindowAccess.Window window, long generation) {
+            WeChatAutofill.Capture request = autofillCapture.get();
+            if (request != null && (request.generation != generation || !request.target.sameTarget(window))
+                    && autofillCapture.compareAndSet(request, null)) {
+                request.cancel();
             }
         }
     }

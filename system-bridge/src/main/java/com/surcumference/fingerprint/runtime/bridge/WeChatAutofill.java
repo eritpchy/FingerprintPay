@@ -19,9 +19,10 @@ import android.view.View;
 import android.view.autofill.AutofillValue;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -32,23 +33,58 @@ public final class WeChatAutofill {
     private static final String PACKAGE = WeChatParallelCapture.PACKAGE;
     private static final String PAYMENT_ACTIVITY = "com.tencent.mm.framework.app.UIPageFragmentActivity";
     private static final String KEY_PREFIX = "tenpay_keyboard_";
-    private static final int BUDGET_MILLIS = 350;
+    private static final int MAX_CAPTURE_MILLIS = 2500;
     private static final ThreadPoolExecutor CAPTURE = new ThreadPoolExecutor(0, 1, 10, TimeUnit.SECONDS,
             new SynchronousQueue<>(), task -> new Thread(task, "FingerprintPay-autofill"));
 
     private WeChatAutofill() { }
 
-    static Bundle capture(SystemWindowAccess windows, SystemWindowAccess.Window target) throws InterruptedException {
-        CaptureProgress progress = new CaptureProgress();
-        long started = SystemClock.elapsedRealtime();
-        long identity = Binder.clearCallingIdentity();
+    static final class Capture {
+        final SystemWindowAccess.Window target;
+        final long generation;
+        private final long started = SystemClock.elapsedRealtime();
+        private final CaptureProgress progress = new CaptureProgress();
+        private final FutureTask<Bundle> task;
+
+        Capture(SystemWindowAccess windows, SystemWindowAccess.Window target, long generation) {
+            this.target = target;
+            this.generation = generation;
+            task = new FutureTask<>(() -> capture(windows, target, progress, started));
+        }
+
+        Bundle await() throws InterruptedException {
+            try {
+                if (task.isCancelled()) throw new CancellationException();
+                CAPTURE.execute(task);
+                long remaining = MAX_CAPTURE_MILLIS - (SystemClock.elapsedRealtime() - started);
+                if (remaining <= 0) throw new TimeoutException();
+                Bundle result = task.get(remaining, TimeUnit.MILLISECONDS);
+                if (SystemClock.elapsedRealtime() - started >= MAX_CAPTURE_MILLIS) throw new TimeoutException();
+                return result;
+            } catch (RejectedExecutionException busy) {
+                logUnavailable("busy", progress, started);
+            } catch (CancellationException canceled) {
+                logUnavailable("canceled", progress, started);
+            } catch (TimeoutException deadline) {
+                logUnavailable("deadline", progress, started);
+            } catch (ExecutionException failed) {
+                logUnavailable(failed.getCause().getClass().getSimpleName(), progress, started);
+            } finally {
+                cancel();
+            }
+            return null;
+        }
+
+        void cancel() { task.cancel(true); }
+    }
+
+    private static Bundle capture(SystemWindowAccess windows, SystemWindowAccess.Window target,
+                                  CaptureProgress progress, long started) throws Exception {
         CompletableFuture<Bundle> data = new CompletableFuture<>();
-        Future<Bundle> snapshot = null;
         try {
-            progress.step = "activity-token";
             IBinder token = windows.activityToken(target);
-            if (token == null || CAPTURE.getActiveCount() != 0) {
-                logUnavailable(token == null ? "missing-token" : "busy", progress, started);
+            if (token == null) {
+                logUnavailable("missing-token", progress, started);
                 return null;
             }
             progress.step = "request";
@@ -57,36 +93,21 @@ public final class WeChatAutofill {
                 return null;
             }
             progress.step = "callback";
-            Bundle extras = data.get(remaining(started), TimeUnit.MILLISECONDS);
+            Bundle extras = data.get();
+            boolean hasStructure = extras != null && extras.containsKey("structure");
+            Log.d("FingerprintPay", "FP320-AUTOFILL-CALLBACK structure=" + hasStructure
+                    + " elapsedMs=" + (SystemClock.elapsedRealtime() - started));
+            if (!hasStructure) {
+                logUnavailable("no-structure", progress, started);
+                return null;
+            }
             progress.step = "structure";
-            snapshot = CAPTURE.submit(() -> decode(windows, target, token, extras, progress));
-            Bundle result = snapshot.get(remaining(started), TimeUnit.MILLISECONDS);
+            Bundle result = decode(windows, target, token, extras, progress);
             if (result == null) logUnavailable("incomplete", progress, started);
             return result;
-        } catch (RejectedExecutionException busy) {
-            return null;
-        } catch (TimeoutException deadline) {
-            logUnavailable("deadline", progress, started);
-            return null;
-        } catch (ExecutionException failed) {
-            logUnavailable(failed.getCause().getClass().getSimpleName(), progress, started);
-            return null;
-        } catch (InterruptedException interrupted) {
-            throw interrupted;
-        } catch (Exception unavailable) {
-            logUnavailable(unavailable.getClass().getSimpleName(), progress, started);
-            return null;
         } finally {
-            if (snapshot != null) snapshot.cancel(true);
             data.cancel(false);
-            Binder.restoreCallingIdentity(identity);
         }
-    }
-
-    private static long remaining(long started) throws TimeoutException {
-        long left = BUDGET_MILLIS - (SystemClock.elapsedRealtime() - started);
-        if (left <= 0) throw new TimeoutException();
-        return left;
     }
 
     private static final class CaptureProgress {
