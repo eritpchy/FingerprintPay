@@ -27,6 +27,7 @@ public final class WindowEvents implements AutoCloseable {
     private final State state;
     private Topology previousState;
     private final AtomicLong revision = new AtomicLong(1);
+    private final AtomicLong targetRevision = new AtomicLong(1);
     private final AtomicBoolean pending = new AtomicBoolean(), closed = new AtomicBoolean();
     private Object windows, focus;
     private Class<?> windowType, focusType;
@@ -60,6 +61,7 @@ public final class WindowEvents implements AutoCloseable {
     }
 
     public long revision() { return revision.get(); }
+    long targetRevision() { return targetRevision.get(); }
     public boolean isClosed() { return closed.get(); }
 
     private Object listener(Class<?> type) {
@@ -74,10 +76,11 @@ public final class WindowEvents implements AutoCloseable {
                     synchronized (this) {
                         if (state != null) {
                             Topology current = state.capture();
-                            if (current.focus.equals(previousState.focus) && current.visible.equals(previousState.visible))
-                                return null;
+                            boolean targetChanged = !current.focus.equals(previousState.focus);
+                            if (!targetChanged && current.visible.equals(previousState.visible)) return null;
+                            if (targetChanged) targetRevision.incrementAndGet();
                             previousState = current;
-                        }
+                        } else targetRevision.incrementAndGet();
                         revision.incrementAndGet();
                     }
                     schedule();
@@ -107,6 +110,7 @@ public final class WindowEvents implements AutoCloseable {
     @Override public void close() {
         if (!closed.compareAndSet(false, true)) return;
         revision.incrementAndGet();
+        targetRevision.incrementAndGet();
         handler.removeCallbacks(delivery);
         if (focus != null) try {
             Reflection.call(service, "removeWindowFocusChangeListener", new Class<?>[]{focusType}, focus);

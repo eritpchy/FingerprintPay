@@ -7,6 +7,7 @@ import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
@@ -147,6 +148,14 @@ public class ConfigActivity extends Activity {
         }
         @JavascriptInterface public int androidUser() { return android.os.Process.myUid() / 100000; }
         @JavascriptInterface public int androidSdk() { return android.os.Build.VERSION.SDK_INT; }
+        @JavascriptInterface public boolean zygiskInstalled() {
+            try {
+                String installation = Settings.Global.getString(getContentResolver(), "fingerprintpay_zygisk_install_boot");
+                return installation != null && installation.equals(Settings.Global.getString(getContentResolver(), "boot_count"));
+            } catch (RuntimeException unavailable) {
+                return false;
+            }
+        }
         @JavascriptInterface public String sealPassword(String pkg, int user, long version, String password) {
             char[] value = password.toCharArray();
             try {

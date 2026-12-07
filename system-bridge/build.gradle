@@ -1,8 +1,28 @@
 apply plugin: 'com.android.library'
 
+def autofillTree = providers.environmentVariable("WECHAT_AUTOFILL_TREE").orNull == "1" &&
+        providers.environmentVariable("WECHAT_AUTOFILL_ONLY").orNull == "1"
+
 android {
     namespace 'com.surcumference.fingerprint.bridge'
-    defaultConfig { minSdk 23 }
+    buildFeatures { buildConfig = true }
+    defaultConfig {
+        minSdk 23
+        ['NATIVE', 'AUTOFILL', 'ACCESSIBILITY'].each { path ->
+            def name = "FP_CAPTURE_${path}"
+            def value = providers.environmentVariable(name).getOrElse('1')
+            if (!(value in ['0', '1'])) throw new GradleException("${name} must be 0 or 1")
+            buildConfigField 'boolean', "CAPTURE_${path}", (value == '1').toString()
+        }
+        def defaultCached = ['NATIVE', 'AUTOFILL', 'ACCESSIBILITY'].every { path ->
+            providers.environmentVariable("FP_CAPTURE_${path}").getOrElse('1') == '1'
+        } ? '1' : '0'
+        def cached = providers.environmentVariable('FP_CAPTURE_CACHED').getOrElse(defaultCached)
+        if (!(cached in ['0', '1'])) throw new GradleException('FP_CAPTURE_CACHED must be 0 or 1')
+        buildConfigField 'boolean', 'CAPTURE_CACHED', (cached == '1').toString()
+        buildConfigField "boolean", "WECHAT_AUTOFILL_ONLY", (providers.environmentVariable("WECHAT_AUTOFILL_ONLY").orNull == "1").toString()
+        buildConfigField "boolean", "WECHAT_AUTOFILL_TREE", autofillTree.toString()
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
@@ -50,9 +70,18 @@ androidComponents.onVariants(androidComponents.selector().withBuildType('release
                     libraries.add(extracted)
                 } else if (file.name.endsWith('.jar')) libraries.add(file)
             }
-            commandLine([new File(sdk.get().asFile, "build-tools/${android.buildToolsVersion}/d8"),
-                    '--release', '--min-api', '23', '--lib', bootClasspath.get().first().asFile,
-                    '--output', directory, classes] + libraries)
+            def buildTools = new File(sdk.get().asFile, "build-tools/${android.buildToolsVersion}")
+            def keep = new File(directory, 'embedded-bridge.pro')
+            keep.text = '''-dontoptimize
+-dontobfuscate
+-keep class com.surcumference.fingerprint.runtime.bridge.SystemBootstrap {
+    public static void start(java.lang.String);
+}
+'''
+            commandLine([new File(System.getProperty('java.home'), 'bin/java'), '-cp',
+                    new File(buildTools, 'lib/d8.jar'), 'com.android.tools.r8.R8',
+                    '--pg-conf', keep, '--release', '--min-api', '23', '--lib',
+                    bootClasspath.get().first().asFile, '--output', directory, classes] + libraries)
         }
         doLast {
             def directory = output.get().asFile

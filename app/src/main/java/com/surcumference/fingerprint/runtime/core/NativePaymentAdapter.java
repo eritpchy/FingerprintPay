@@ -25,8 +25,10 @@ public final class NativePaymentAdapter implements PaymentAdapter {
     }
 
     public static boolean selectingPaymentMethod(String pkg, long version, String activity, ViewTree tree) {
-        return com.surcumference.fingerprint.runtime.bridge.AlipayWindow.matches(pkg, activity)
-                && AlipayPaymentAdapter.longPasswordStageHidden(tree);
+        if (com.surcumference.fingerprint.runtime.bridge.AlipayWindow.matches(pkg, activity))
+            return AlipayPaymentAdapter.longPasswordStageHidden(tree);
+        return "com.unionpay".equals(pkg) && UnionPayKeyboard.supports(version, activity)
+                && UnionPayKeyboard.selectingPaymentMethod(tree);
     }
 
     @Override public Candidate recognize(String pkg, long version, String activity, ViewTree tree,
@@ -35,6 +37,7 @@ public final class NativePaymentAdapter implements PaymentAdapter {
         if (JdPaymentAdapter.accepts(pkg, activity)) return jd.recognize(pkg, version, activity, tree, labels);
         if (com.surcumference.fingerprint.runtime.bridge.PaymentApplications.alipay(pkg))
             return alipay.recognize(pkg, version, activity, tree, labels);
+        if ("com.unionpay".equals(pkg)) return UnionPayKeyboard.recognize(version, activity, tree);
         boolean wechatForm = "com.tencent.mm".equals(pkg) && activity.endsWith(".framework.app.UIPageFragmentActivity");
         if (wechatForm && !hasWeChatPasswordForm(tree)) return null;
         String prefix = null, keyboard = null, password = null;
@@ -44,8 +47,6 @@ public final class NativePaymentAdapter implements PaymentAdapter {
                 prefix = "tenpay_keyboard_"; break;
             case "com.tencent.mobileqq":
                 keyboard = "MyKeyboardWindow"; password = "PasswordEditText"; break;
-            case "com.unionpay":
-                keyboard = "UPSecretKeyBoard"; password = "UPPasswordView"; break;
             default: return null;
         }
         int root = -1;

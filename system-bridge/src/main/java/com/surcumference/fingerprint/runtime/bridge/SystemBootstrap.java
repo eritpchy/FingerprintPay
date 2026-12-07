@@ -127,6 +127,7 @@ public final class SystemBootstrap extends Binder {
 
     private void initialize() {
         try {
+            android.util.Log.i("FingerprintPay", "FP-CAPTURE-BUILD " + CapturePolicy.buildMode());
             Object service = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "window");
             boolean booted = "1".equals(Class.forName("android.os.SystemProperties")
                     .getMethod("get", String.class).invoke(null, "sys.boot_completed"));
@@ -141,7 +142,8 @@ public final class SystemBootstrap extends Binder {
             }
             windows = new SystemWindowAccess();
             dimmer = new PaymentDimmer(handler);
-            guard = new TouchGuard(this::windowRevision, ended -> handler.post(() -> protectionEnded(ended)));
+            guard = new TouchGuard(this::paymentWindowRevision, this::windowRevision,
+                    ended -> handler.post(() -> protectionEnded(ended)));
             String capabilityCode = null;
             try { input = new SystemInputDispatcher(); }
             catch (ReflectiveOperationException | RuntimeException unavailable) {
@@ -288,7 +290,14 @@ public final class SystemBootstrap extends Binder {
         try {
             java.util.List<SystemWindowAccess.Window> attempted;
             synchronized (attemptedWindows) { attempted = new ArrayList<>(attemptedWindows.values()); }
-            for (SystemWindowAccess.Window old : attempted) if (!windows.registered(old)) attemptedWindows.remove(old.token);
+            for (SystemWindowAccess.Window old : attempted) {
+                if (!windows.attemptEnded(old)) continue;
+                synchronized (attemptedWindows) {
+                    if (attemptedWindows.get(old.token) != old) continue;
+                    attemptedWindows.remove(old.token);
+                }
+                android.util.Log.d("FingerprintPay", "FP320-WINDOW-ATTEMPT_ENDED app=" + old.packageName);
+            }
             SystemWindowAccess.Window next = windows.paymentWindow(TARGETS);
             SystemWindowAccess.Window previous = target;
             for (Peer peer : peers.values()) if (biometric != null) {
@@ -298,7 +307,9 @@ public final class SystemBootstrap extends Binder {
                     guard.sensorRegion(peer.lease, windows.fingerprintRegion(peer.leaseWindow.displayId, sensor), sensorRevision);
                 }
                 boolean ownsPrompt = biometric.ownsPrompt(peer.worker);
-                if (ownsPrompt && next == null && windows.biometricPromptFocused()) {
+                if (ownsPrompt && (next == null || previous != null && previous.sameTarget(next))
+                        && windows.biometricPromptFocused()
+                        && (peer.leaseWindow == null || windows.activityUnchanged(peer.leaseWindow))) {
                     if (peer.lease != null) guard.promptVisible(peer.lease, true);
                     return;
                 }
@@ -310,6 +321,12 @@ public final class SystemBootstrap extends Binder {
                         android.util.Log.d("FingerprintPay", "authentication-window changed: target=" + (next != null)
                                 + " sameToken=" + (previous != null && next != null && previous.token.equals(next.token))
                                 + " ownsPrompt=" + ownsPrompt + " focusMissing=" + windows.focusMissing());
+                }
+            }
+            if (next != null) synchronized (attemptedWindows) {
+                if (next.resumedAfter(attemptedWindows.get(next.token))) {
+                    attemptedWindows.remove(next.token);
+                    android.util.Log.d("FingerprintPay", "FP320-WINDOW-ATTEMPT_RESUMED app=" + next.packageName);
                 }
             }
             if (dimmer != null) dimmer.windowChanged(next);
@@ -324,7 +341,7 @@ public final class SystemBootstrap extends Binder {
     }
 
     private boolean targetAwaitingFocus(SystemWindowAccess.Window window) throws ReflectiveOperationException {
-        boolean waiting = window != null && windows.focusMissing() && windows.registered(window);
+        boolean waiting = window != null && windows.focusMissing() && windows.activityUnchanged(window);
         if (waiting && android.util.Log.isLoggable("FingerprintPay", android.util.Log.DEBUG))
             android.util.Log.d("FingerprintPay", "authentication-window focus gap retained");
         return waiting;
@@ -333,6 +350,11 @@ public final class SystemBootstrap extends Binder {
     private long windowRevision() {
         WindowEvents current = events;
         return current == null ? -1 : current.revision();
+    }
+
+    private long paymentWindowRevision() {
+        WindowEvents current = events;
+        return current == null ? -1 : current.targetRevision();
     }
 
     private void refreshObservation() {
@@ -495,6 +517,7 @@ public final class SystemBootstrap extends Binder {
         volatile TouchGuard.Session lease, authorized;
         SystemWindowAccess.Window leaseWindow;
         long credentialVersion, restoreRevision = -1, restoreSince, lastFailureAt, lastInputFailureAt;
+        private long authorizedLayoutRevision;
         Runnable leaseExpiry;
         final Runnable healthy, connectionTimeout;
         boolean windowDelivered;
@@ -536,8 +559,9 @@ public final class SystemBootstrap extends Binder {
         @Override public void binderDied() { handler.post(this::close); }
 
         @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
-            if (code == RuntimeProtocol.WECHAT_NATIVE_CAPTURE || code == RuntimeProtocol.WECHAT_AUTOFILL)
-                return captureWeChat(code, data, reply);
+            if (code == RuntimeProtocol.PARALLEL_NATIVE_CAPTURE || code == RuntimeProtocol.WECHAT_AUTOFILL
+                    || code == RuntimeProtocol.ACCESSIBILITY_CAPTURE || code == RuntimeProtocol.CACHED_CAPTURE)
+                return captureParallel(code, data, reply);
             return transactLocked(code, data, reply);
         }
 
@@ -579,6 +603,8 @@ public final class SystemBootstrap extends Binder {
                                 throw new SecurityException("Invalid authentication presentation");
                             long caller = Binder.clearCallingIdentity();
                             TouchGuard.Session requestedLease = lease;
+                            boolean systemPresentation = biometric.presentation(presentation) == RuntimeProtocol.PROMPT_SYSTEM;
+                            boolean checkSystemDim = systemPresentation && android.os.Build.VERSION.SDK_INT >= 36;
                             authorized = null; remaining = 0; confirmationPending = false; restoreRevision = -1;
                             try {
                                 if (requestedLease != null) {
@@ -588,13 +614,14 @@ public final class SystemBootstrap extends Binder {
                                             throw new SecurityException("Payment flow already attempted");
                                         attemptedWindows.put(leaseWindow.token, leaseWindow);
                                     }
-                                    guard.suspend(requestedLease, biometric.presentation(presentation) != RuntimeProtocol.PROMPT_SYSTEM); prompt = true;
+                                    guard.suspend(requestedLease, !systemPresentation); prompt = true;
                                 }
                                 biometric.authenticate(worker, user, operation, title, presentation, leaseWindow == null ? 0 : leaseWindow.displayId,
                                         leaseWindow != null ? leaseWindow.packageName : topActivityPackage(), new SystemBiometric.Result() {
                                     public void completed(boolean success, int error) {
                                         guard.sensorRegion(requestedLease, null, 0);
-                                        handler.post(() -> completeAuthentication(callback, requestedLease, success, error, SystemClock.elapsedRealtime() + 2000));
+                                        handler.post(() -> completeAuthentication(callback, requestedLease, success, error,
+                                                SystemClock.elapsedRealtime() + 2000, checkSystemDim));
                                     }
                                     public void promptBounds(Rect bounds) { guard.promptBounds(requestedLease, bounds); }
                                 });
@@ -621,6 +648,8 @@ public final class SystemBootstrap extends Binder {
                                 android.util.Log.w("FingerprintPay", "FP320-CAP-TARGET_REJECTED");
                                 throw changed;
                             }
+                            if (!CapturePolicy.nativeEnabled(captured.packageName))
+                                throw new SecurityException("Native capture disabled");
                             int format = data.readInt();
                             if (format < 0 || format > 1 || format == 0 && ViewDebugChannel.supportedFormat() != ViewDebugChannel.Format.ENCODED)
                                 throw new SecurityException("Unsupported capture format");
@@ -645,7 +674,7 @@ public final class SystemBootstrap extends Binder {
                             if (!filter.attached()) throw new IllegalStateException("Input protection unavailable");
                             credentialVersion = nextVersion;
                             lease = guard.arm(worker, protectedWindow.token, protectedWindow.frame(), keyboard, protectedWindow.displayId,
-                                    events.revision(), until, protectedWindow.protectTouch, volume);
+                                    paymentWindowRevision(), until, protectedWindow.protectTouch, volume);
                             filterLease = lease; leaseWindow = protectedWindow;
                             long visualCaller = Binder.clearCallingIdentity();
                             try { if (usesPaymentDim()) dimmer.show(lease, protectedWindow, windows.dimTarget(protectedWindow), until, worker); }
@@ -659,17 +688,30 @@ public final class SystemBootstrap extends Binder {
                             if (closed || activeBackend() != backend) { guard.cancel(lease); throw new SecurityException("Runtime changed"); }
                             leaseToken = new Binder(); reply.writeNoException(); reply.writeStrongBinder(leaseToken); return true;
                         case RuntimeProtocol.BEGIN_INPUT:
-                            if (leaseToken == null || !leaseToken.equals(data.readStrongBinder()) || lease == null
-                                    || authorized != lease || remaining != 0 || !guard.valid(lease) || leaseWindow == null || (usesPaymentDim() && !dimmer.inputReady(lease))) throw new SecurityException("Fingerprint authorization required");
+                            IBinder inputToken = data.readStrongBinder();
+                            if (leaseToken == null || !leaseToken.equals(inputToken) || lease == null || leaseWindow == null)
+                                throw new SecurityException("Input lease missing");
+                            if (authorized != lease || remaining != 0)
+                                throw new SecurityException("Input authorization missing");
+                            if (!guard.valid(lease) || !leaseWindow.sameTarget(windows.focused(allowed())))
+                                throw new SecurityException("Input payment window changed");
+                            if (usesPaymentDim() && !dimmer.inputReady(lease))
+                                throw new SecurityException("Input dim protection unavailable");
                             int count = data.readInt(); long version = data.readLong(); int mode = data.readInt(), confirm = data.readInt();
                             if (confirm < 0 || confirm > 1) throw new SecurityException("Invalid confirmation plan");
-                            Rect confirmBounds = confirm == 1 ? Rect.CREATOR.createFromParcel(data) : null; complete(data);
+                            Rect confirmBounds = confirm == 1 ? Rect.CREATOR.createFromParcel(data) : null;
+                            Rect refreshedKeyboard = data.dataAvail() == 4 * Integer.BYTES ? Rect.CREATOR.createFromParcel(data) : null;
+                            complete(data);
                             if (count < 1 || count > 256 || version != credentialVersion || mode < 0 || mode > 1
                                     || confirm == 1 && mode != 1
+                                    || refreshedKeyboard != null && mode == 1 && confirm == 0
                                     || mode == 1 && !AlipayWindow.matches(leaseWindow.packageName, leaseWindow.activity)) throw new SecurityException("Input plan changed");
-                            long inputLifetime = guard.beginInput(lease);
-                            if (confirmBounds != null) guard.allowConfirmation(lease, confirmBounds);
+                            long inputLifetime = guard.beginInput(lease, refreshedKeyboard, confirmBounds);
                             if (leaseExpiry != null) { handler.removeCallbacks(leaseExpiry); handler.postDelayed(leaseExpiry, inputLifetime); }
+                            if (android.util.Log.isLoggable("FingerprintPay", android.util.Log.DEBUG))
+                                android.util.Log.d("FingerprintPay", "FP320-INPUT-BEGIN app=" + leaseWindow.packageName
+                                        + " layoutChanged=" + (authorizedLayoutRevision != windowRevision())
+                                        + " keyboardRefreshed=" + (refreshedKeyboard != null));
                             remaining = count; sequence = 0; inputMode = mode; confirmationPending = confirm == 1; authorized = null; break;
                         case RuntimeProtocol.END_EPISODE:
                             SystemWindowAccess.Window ended = requireTarget(data.readStrongBinder(), data.readLong()); complete(data);
@@ -737,24 +779,31 @@ public final class SystemBootstrap extends Binder {
             }
         }
 
-        private boolean captureWeChat(int code, Parcel data, Parcel reply) {
-            boolean nativePath = code == RuntimeProtocol.WECHAT_NATIVE_CAPTURE;
+        private boolean captureParallel(int code, Parcel data, Parcel reply) {
+            boolean nativePath = code == RuntimeProtocol.PARALLEL_NATIVE_CAPTURE;
+            boolean autofill = code == RuntimeProtocol.WECHAT_AUTOFILL;
+            boolean cached = code == RuntimeProtocol.CACHED_CAPTURE;
             ParcelFileDescriptor destination = null;
             WeChatAutofill.Capture autofillRequest = null;
-            String path = nativePath ? "NATIVE" : "AUTOFILL";
+            String path = nativePath ? "NATIVE" : autofill ? "AUTOFILL" : cached ? "CACHED" : "ACCESSIBILITY";
             long started = -1;
             try {
-                if (Binder.getCallingUid() != uid || data.dataSize() > 4096) return false;
+                if (Binder.getCallingUid() != uid || data.dataSize() > (autofill || cached ? 8192 : 4096)) return false;
                 data.enforceInterface(RuntimeProtocol.BRIDGE);
                 IBinder token = data.readStrongBinder();
                 long generation = data.readLong();
                 SystemWindowAccess.Window window;
+                String[] anchors = null;
                 int format = -1;
                 synchronized (this) {
                     if (closed || Binder.getCallingPid() != pid)
                         throw new SecurityException("Parallel capture peer unavailable");
                     window = requireTarget(token, generation);
-                    if (!WeChatParallelCapture.supports(window.packageName))
+                    boolean enabled = nativePath ? CapturePolicy.nativeEnabled(window.packageName)
+                            : autofill ? CapturePolicy.autofillEnabled(window.packageName)
+                            : cached ? CapturePolicy.cachedEnabled(window.packageName, window.displayId)
+                            : CapturePolicy.accessibilityEnabled(window.packageName, window.displayId);
+                    if (!enabled)
                         throw new SecurityException("Parallel capture target unavailable");
                     if (nativePath) {
                         format = data.readInt();
@@ -762,9 +811,15 @@ public final class SystemBootstrap extends Binder {
                             throw new SecurityException("Unsupported capture format");
                         destination = ParcelFileDescriptor.CREATOR.createFromParcel(data);
                     }
+                    if (cached || autofill && data.dataAvail() > 0) {
+                        if (!CapturePolicy.cachedEnabled(window.packageName, window.displayId))
+                            throw new SecurityException("Cached controls unavailable");
+                        anchors = ControlAnchors.normalize(data.createStringArray(), window.packageName);
+                        if (anchors.length == 0) throw new SecurityException("Missing cached controls");
+                    }
                     complete(data);
-                    if (!nativePath) {
-                        autofillRequest = new WeChatAutofill.Capture(windows, window, generation);
+                    if (autofill) {
+                        autofillRequest = new WeChatAutofill.Capture(windows, window, generation, anchors);
                         if (!autofillCapture.compareAndSet(null, autofillRequest))
                             throw new IllegalStateException("Autofill capture already pending");
                         if (closed || activeBackend() != backend || targetRevision != generation
@@ -782,10 +837,15 @@ public final class SystemBootstrap extends Binder {
                     try {
                         size = windows.capture(window, channel, ViewDebugChannel.Format.values()[format], destination);
                     } finally { Binder.restoreCallingIdentity(identity); }
-                } else {
+                } else if (autofill) {
                     structure = autofillRequest.await();
+                } else if (cached) {
+                    structure = AccessibilityPaymentCapture.captureAnchors(windows, window, anchors);
+                } else {
+                    structure = AccessibilityPaymentCapture.capture(windows, window);
                 }
                 synchronized (this) { validateCapturedTarget(window, generation); }
+                if (autofill) WeChatAutofill.claimTree(structure);
                 reply.writeNoException();
                 if (nativePath) reply.writeInt(size);
                 else reply.writeBundle(structure);
@@ -817,37 +877,66 @@ public final class SystemBootstrap extends Binder {
             } catch (ReflectiveOperationException | RuntimeException unavailable) { return "android"; }
         }
 
-        void completeAuthentication(IBinder callback, TouchGuard.Session expected, boolean success, int error, long until) {
+        void completeAuthentication(IBinder callback, TouchGuard.Session expected, boolean success, int error,
+                                    long until, boolean checkSystemDim) {
             if (expected == null) { authResult(callback, success, error); return; }
             try {
+                long revision = paymentWindowRevision();
                 SystemWindowAccess.Window current = target;
-                if (!success || closed || activeBackend() != backend || expected != lease || !guard.valid(expected) || current == null
+                if (!success || closed || activeBackend() != backend || expected != lease || !guard.valid(expected)
+                        || leaseWindow == null || !leaseWindow.sameTarget(current)
                         || SystemClock.elapsedRealtime() >= until)
                     throw new IllegalStateException("Authorization expired");
                 if (usesPaymentDim()) dimmer.authorize(expected);
                 if (!current.sameTarget(windows.focused(allowed())) || windows.biometricPromptPresent(current.displayId)) {
+                    restoreRevision = -1;
                     if (SystemClock.elapsedRealtime() < until && biometric.ownsPrompt(worker)
                             && (windows.biometricPromptFocused() || current.sameTarget(windows.paymentWindow(allowed()))
                                 || targetAwaitingFocus(current))) {
-                        handler.postDelayed(() -> completeAuthentication(callback, expected, true, 0, until), 50); return;
+                        handler.postDelayed(() -> completeAuthentication(callback, expected, true, 0, until, checkSystemDim), 50); return;
                     }
                     throw new IllegalStateException("Payment window left");
                 }
                 if (windows.fingerprintOverlayPresent(current.displayId)) {
+                    restoreRevision = -1;
                     if (SystemClock.elapsedRealtime() >= until) throw new IllegalStateException("Fingerprint overlay remained visible");
-                    handler.postDelayed(() -> completeAuthentication(callback, expected, true, 0, until), 50); return;
+                    handler.postDelayed(() -> completeAuthentication(callback, expected, true, 0, until, checkSystemDim), 50); return;
                 }
-                long revision = events.revision(), now = SystemClock.elapsedRealtime();
+                long now = SystemClock.elapsedRealtime();
                 if (restoreRevision != revision) { restoreRevision = revision; restoreSince = now; }
                 if (now - restoreSince < 100) {
                     if (now >= until) throw new IllegalStateException("Window restoration expired");
-                    handler.postDelayed(() -> completeAuthentication(callback, expected, true, 0, until), 50); return;
+                    handler.postDelayed(() -> completeAuthentication(callback, expected, true, 0, until, checkSystemDim), 50); return;
                 }
-                guard.resume(expected, revision); prompt = false; authorized = expected;
+                if (checkSystemDim) {
+                    SystemPromptDim.State dim = SystemPromptDim.inspect(current);
+                    now = SystemClock.elapsedRealtime();
+                    if (now >= until) throw new IllegalStateException("Input-window restoration expired");
+                    if (SystemPromptDim.mustWait(dim, now - restoreSince)) {
+                        android.util.Log.d("FingerprintPay", "FP320-INPUT-WAIT app=" + current.packageName
+                                + " systemDim=" + dim + " restoredMs=" + (now - restoreSince));
+                        handler.postDelayed(() -> completeAuthentication(callback, expected, true, 0, until, true), 50); return;
+                    }
+                    if (!guard.valid(expected) || expected != lease || activeBackend() != backend
+                            || !current.sameTarget(target)) {
+                        throw new IllegalStateException("Payment authorization changed during input readiness check");
+                    }
+                    if (!current.sameTarget(windows.focused(allowed())) || paymentWindowRevision() != revision) {
+                        restoreRevision = -1;
+                        handler.postDelayed(() -> completeAuthentication(callback, expected, true, 0, until, true), 50); return;
+                    }
+                    android.util.Log.d("FingerprintPay", "FP320-INPUT-READY app=" + current.packageName
+                            + " systemDim=" + dim + " restoredMs=" + (now - restoreSince));
+                }
+                guard.resume(expected, revision); prompt = false;
+                authorizedLayoutRevision = windowRevision(); authorized = expected;
                 authResult(callback, true, 0);
             } catch (Exception failure) {
                 if (success) reportUnavailable("authentication-restoration", failure);
-                prompt = false; guard.cancel(expected); authResult(callback, false, error == 0 ? 5 : error);
+                int failureCode = error != 0 ? error
+                        : success && checkSystemDim && SystemClock.elapsedRealtime() >= until
+                            ? RuntimeProtocol.AUTH_INPUT_NOT_READY : 5;
+                prompt = false; guard.cancel(expected); authResult(callback, false, failureCode);
             }
         }
 
@@ -906,12 +995,13 @@ public final class SystemBootstrap extends Binder {
             });
         }
         void authResult(IBinder callback, boolean success, int error) {
-            if (callback == null) return;
-            success = success && !closed && activeBackend() == backend;
-            Parcel data = Parcel.obtain();
-            try { data.writeInterfaceToken(RuntimeProtocol.WORKER); data.writeInt(success ? 1 : 0); data.writeInt(error);
-                callback.transact(RuntimeProtocol.AUTH_RESULT, data, null, IBinder.FLAG_ONEWAY);
-            } catch (Exception ignored) { } finally { data.recycle(); }
+            boolean accepted = success && activeBackend() == backend;
+            // Authentication and lease release share the worker binder's ordered oneway queue.
+            send(RuntimeProtocol.AUTH_RESULT, data -> {
+                data.writeStrongBinder(callback);
+                data.writeInt(accepted ? 1 : 0);
+                data.writeInt(error);
+            });
         }
         void send(int code, Writer writer) {
             if (closed || pid == -1 || worker == null) return;

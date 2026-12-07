@@ -1,17 +1,18 @@
 package com.surcumference.fingerprint.runtime.worker;
 
-import android.content.Context;
 import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.SystemClock;
 import android.util.Log;
-import com.surcumference.fingerprint.runtime.bridge.WeChatParallelCapture;
+import com.surcumference.fingerprint.runtime.bridge.CapturePolicy;
+import com.surcumference.fingerprint.runtime.bridge.ControlAnchors;
 import com.surcumference.fingerprint.runtime.core.*;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.SynchronousQueue;
@@ -22,11 +23,22 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 final class PaymentSnapshots implements AutoCloseable {
+    private static final CaptureProvider NATIVE = new NativeCapture();
+    private static final CaptureProvider AUTOFILL = new AutofillCapture();
+    private static final CaptureProvider ACCESSIBILITY = new AccessibilityCapture();
+    private static final CaptureProvider CACHED = new CachedCapture();
+    private static final CaptureProvider[] PROVIDERS = {CACHED, NATIVE, AUTOFILL, ACCESSIBILITY};
     private final WindowCapture capture;
     private final WorkerBridge bridge;
-    private final Context context;
+    private final PaymentControlCache cache;
+    private String[] learnedAnchors;
+    private boolean cachedAutofill;
+    private boolean builtInAnchors;
     private String stage = "idle", inputState = "UNKNOWN";
     private String failure = "none";
+    private volatile org.json.JSONObject lastWeChatAutofill;
+    private volatile org.json.JSONObject weChatAutofillTree;
+    private long lastAutofillAttempt;
     private long duration, captureMillis, parseMillis;
     private long probeMillis, binaryMillis, selectorMillis;
     private int keyCount, captureBytes;
@@ -37,11 +49,10 @@ final class PaymentSnapshots implements AutoCloseable {
     private long inputRevision;
     private long appVersion;
     private WindowIdentity textWindow;
-    private WindowIdentity accessibilityWindow;
     private WindowIdentity parallelWindow;
     private WindowIdentity reportedRouteWindow;
     private String reportedRouteReason;
-    private CapturePath parallelPath;
+    private CaptureProvider parallelPath;
     private ThreadPoolExecutor parallelPool;
     private long captureAttempt;
     private PaymentPresentation presentation, paymentPresentation;
@@ -50,15 +61,21 @@ final class PaymentSnapshots implements AutoCloseable {
         return new org.json.JSONObject().put("stage", stage).put("input", inputState).put("keys", keyCount)
                 .put("failure", failure).put("durationMs", duration).put("captureMs", captureMillis).put("captureBytes", captureBytes)
                 .put("parseMs", parseMillis).put("watchProbeMs", probeMillis)
-                .put("watchBinaryMs", binaryMillis).put("selectorReadMs", selectorMillis);
+                .put("watchBinaryMs", binaryMillis).put("selectorReadMs", selectorMillis)
+                .put("capturePaths", CapturePolicy.buildMode())
+                .put("lastWeChatAutofill", lastWeChatAutofill).put("weChatAutofillTree", weChatAutofillTree);
     }
     private final NativePaymentAdapter adapter = new NativePaymentAdapter();
-    PaymentSnapshots(WorkerBridge bridge, Context context) {
-        this(bridge, context, new WindowCapture(bridge));
+    PaymentSnapshots(WorkerBridge bridge) {
+        this(bridge, null);
     }
 
-    private PaymentSnapshots(WorkerBridge bridge, Context context, WindowCapture capture) {
-        this.bridge = bridge; this.context = context; this.capture = capture;
+    PaymentSnapshots(WorkerBridge bridge, PaymentControlCache cache) {
+        this(bridge, new WindowCapture(bridge), cache);
+    }
+
+    private PaymentSnapshots(WorkerBridge bridge, WindowCapture capture, PaymentControlCache cache) {
+        this.bridge = bridge; this.capture = capture; this.cache = cache;
     }
 
     long watchDelayMillis(boolean confirmingWithdrawal, boolean returning) {
@@ -90,7 +107,29 @@ final class PaymentSnapshots implements AutoCloseable {
     }
 
     Probe probe(WorkerBridge.Target target, long credentialVersion) throws Exception {
-        if (!WeChatParallelCapture.supports(target.identity.packageName)) return probeNative(target, credentialVersion, false);
+        if (!NATIVE.supports(target)) {
+            long started = SystemClock.elapsedRealtime();
+            PaymentSnapshot snapshot = read(target, appVersion, credentialVersion);
+            binaryMillis = probeMillis = SystemClock.elapsedRealtime() - started;
+            selectorMillis = 0;
+            if (snapshot == null) throw new IOException("Enabled capture paths returned no snapshot");
+            return new Probe(presentation, false, true, snapshot);
+        }
+        CaptureProvider selected = target.identity.equals(parallelWindow) ? parallelPath : null;
+        if (selected == ACCESSIBILITY || selected == CACHED) {
+            long started = SystemClock.elapsedRealtime();
+            PaymentSnapshots branch = fork();
+            CaptureResult current = captureCandidate(branch, target, appVersion, credentialVersion, false,
+                    selected, ++captureAttempt);
+            if (current != null) {
+                binaryMillis = probeMillis = SystemClock.elapsedRealtime() - started;
+                selectorMillis = 0;
+                return new Probe(branch.presentation, false, true, current.snapshot);
+            }
+            Probe original = probeNative(target, credentialVersion, true);
+            return original.payment && !original.selecting ? new Probe(paymentPresentation, false, true) : original;
+        }
+        if (!AUTOFILL.supports(target)) return probeNative(target, credentialVersion, false);
         long started = SystemClock.elapsedRealtime();
         long attempt = ++captureAttempt;
         PaymentSnapshots nativeCapture = fork();
@@ -104,12 +143,18 @@ final class PaymentSnapshots implements AutoCloseable {
             long began = SystemClock.elapsedRealtime();
             logPathStart(attempt, CapturePath.NATIVE, began);
             Probe result = null;
+            String reason = "NO_MATCH";
             try { return result = nativeCapture.probeNative(target, credentialVersion, true); }
-            finally { logPathEnd(attempt, CapturePath.NATIVE, began, result != null && result.payment); }
+            catch (Exception error) { reason = error.getClass().getSimpleName(); throw error; }
+            finally {
+                boolean valid = result != null && result.payment;
+                logPathEnd(attempt, CapturePath.NATIVE, began, valid, valid ? "" : " app=" + target.identity.packageName
+                        + " stage=probe reason=" + (result != null && result.selecting ? "SELECTING" : reason));
+            }
         });
         Future<CaptureResult> af = parallelPool().submit(() ->
-                captureCandidate(fast, target, version, credentialVersion, false, CapturePath.AUTOFILL, attempt));
-        boolean autofillPresentation = parallelPath == CapturePath.AUTOFILL && target.identity.equals(parallelWindow);
+                captureCandidate(fast, target, version, credentialVersion, false, AUTOFILL, attempt));
+        boolean autofillPresentation = parallelPath == AUTOFILL && target.identity.equals(parallelWindow);
         if (autofillPresentation) {
             CaptureResult result = af.get();
             if (result != null && isCurrent(target, result.snapshot)) {
@@ -152,8 +197,9 @@ final class PaymentSnapshots implements AutoCloseable {
                     target.activity, tree, Collections.emptyMap());
             boolean selectingMethod = NativePaymentAdapter.selectingPaymentMethod(target.identity.packageName, appVersion,
                     target.activity, tree);
-            if (selectingMethod || current.sameStructure(paymentPresentation) || accessibilityWindow != null
-                    && accessibilityWindow.sameWindow(target.identity)) selectors = Collections.emptySet();
+            boolean unionPayNative = "com.unionpay".equals(target.identity.packageName)
+                    && candidate != null && candidate.stableIds;
+            if (current.sameStructure(paymentPresentation) || unionPayNative || selectingMethod) selectors = Collections.emptySet();
             else if (candidate != null && !current.sameStructure(presentation)) {
                 long labelsStarted = SystemClock.elapsedRealtime();
                 text = format == 1 ? encoded : capture.read(target, 1, parallel);
@@ -179,7 +225,7 @@ final class PaymentSnapshots implements AutoCloseable {
 
     private boolean jdTextSnapshot(WorkerBridge.Target target) {
         String pkg = target.identity.packageName;
-        return JdPaymentAdapter.textSnapshot(pkg, target.activity) || JdPaymentAdapter.embeddedCashier(pkg, appVersion, target.activity);
+        return JdPaymentAdapter.prefersTextSnapshot(pkg, target.activity);
     }
 
     PaymentSnapshot read(WorkerBridge.Target target, long appVersion, long credentialVersion) throws Exception {
@@ -187,40 +233,55 @@ final class PaymentSnapshots implements AutoCloseable {
     }
 
     PaymentSnapshot read(WorkerBridge.Target target, long appVersion, long credentialVersion, boolean confirming) throws Exception {
-        if ("com.tencent.mm".equals(target.identity.packageName)) {
-            boolean parallel = WeChatParallelCapture.supports(target.identity.packageName);
-            String reason = parallel ? "PLATFORM_AVAILABLE" : "SDK";
+        boolean nativeAvailable = NATIVE.supports(target);
+        boolean autofillAvailable = AUTOFILL.supports(target);
+        boolean accessibilityAvailable = ACCESSIBILITY.supports(target);
+        boolean cacheAvailable = hasControlAnchors(target, appVersion);
+        int enabled = (nativeAvailable ? 1 : 0) + (autofillAvailable ? 1 : 0) + (accessibilityAvailable ? 1 : 0)
+                + (cacheAvailable ? 1 : 0);
+        if (autofillAvailable || accessibilityAvailable || cacheAvailable || "com.tencent.mm".equals(target.identity.packageName)) {
+            String reason = enabled > 0 ? "PLATFORM_AVAILABLE" : "UNAVAILABLE";
             if (!target.identity.sameWindow(reportedRouteWindow) || !reason.equals(reportedRouteReason)) {
                 reportedRouteWindow = target.identity;
                 reportedRouteReason = reason;
-                Log.i("FingerprintPay", "FP320-CAPTURE-ROUTE app=com.tencent.mm versionCode=" + appVersion
+                String path = enabled > 1 ? "PARALLEL" : autofillAvailable ? "AUTOFILL_ONLY"
+                        : accessibilityAvailable ? "ACCESSIBILITY_ONLY" : nativeAvailable ? "NATIVE"
+                        : cacheAvailable ? "CACHED" : "NONE";
+                Log.i("FingerprintPay", "FP320-CAPTURE-ROUTE app=" + target.identity.packageName + " versionCode=" + appVersion
                         + " sdk=" + android.os.Build.VERSION.SDK_INT + " path="
-                        + (parallel ? "PARALLEL" : "NATIVE") + " reason=" + reason);
+                        + path + " reason=" + reason);
             }
-            if (parallel) return readParallel(target, appVersion, credentialVersion, confirming);
         }
-        return readNative(target, appVersion, credentialVersion, confirming, false);
+        if (autofillAvailable || accessibilityAvailable || cacheAvailable)
+            return readParallel(target, appVersion, credentialVersion, confirming);
+        if (!nativeAvailable) return null;
+        PaymentSnapshot result = NATIVE.read(this, target, appVersion, credentialVersion, confirming, false);
+        if (result != null && currentWindow(target) && fresh(result)) learn(target, appVersion, learnedAnchors);
+        return result;
     }
 
     boolean resetParallelPath(WorkerBridge.Target target) {
-        if (!WeChatParallelCapture.supports(target.identity.packageName)) return false;
+        if (!AUTOFILL.supports(target) && !ACCESSIBILITY.supports(target) && parallelPath != CACHED) return false;
         parallelWindow = null;
         parallelPath = null;
         return true;
     }
 
+    boolean usesDirectAnchors(WindowIdentity window) {
+        return window.equals(parallelWindow) && parallelPath == CACHED;
+    }
+
     private PaymentSnapshot readNative(WorkerBridge.Target target, long appVersion, long credentialVersion,
                                        boolean confirming, boolean parallel) throws Exception {
         this.appVersion = appVersion;
+        learnedAnchors = null;
         long started = SystemClock.elapsedRealtime(); stage = "capture"; keyCount = 0; inputState = "UNKNOWN";
         failure = "none"; captureMillis = parseMillis = 0; captureBytes = 0;
         long snapshotAt = started;
         byte[] encoded = null, text = null;
         try {
-            if (accessibilityWindow != null && !accessibilityWindow.sameWindow(target.identity)) accessibilityWindow = null;
-            boolean accessibility = accessibilityWindow != null && accessibilityWindow.sameWindow(target.identity);
-            int format = !accessibility && (jdTextSnapshot(target)
-                    || credentialVersion != 0 && textWindow != null && textWindow.sameWindow(target.identity)) ? 1 : target.format;
+            int format = jdTextSnapshot(target) || credentialVersion != 0 && textWindow != null
+                    && textWindow.sameWindow(target.identity) ? 1 : target.format;
             encoded = captureTimed(target, format, parallel);
             snapshotAt = captureTimestamp(format, started);
             if (format == 1) text = encoded;
@@ -246,38 +307,19 @@ final class PaymentSnapshots implements AutoCloseable {
                 return missing(target, candidate, snapshotAt);
             }
             if ((!candidate.stableIds || candidate.editable != null) && text == null) {
-                if (accessibility) {
-                    stage = "accessibility";
-                    candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity,
-                            tree, accessibilityLabels(target, tree));
-                    snapshotAt = SystemClock.elapsedRealtime();
-                } else {
-                    stage = "text-capture";
-                    textWindow = target.identity;
-                    snapshotAt = SystemClock.elapsedRealtime();
-                    text = captureTimed(target, 1, parallel);
-                    snapshotAt = captureTimestamp(1, snapshotAt);
-                    stage = "text-decode";
-                    try {
-                        exported = TextViewDecoder.inspect(text, target.frame.left, target.frame.top);
-                        tree = exported.tree;
-                        presentation = new PaymentPresentation(tree);
-                        candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity, tree, Collections.emptyMap());
-                        if (candidate == null) {
-                            report(target, "NO_MATCH", started, null);
-                            return null;
-                        }
-                    } catch (IOException incomplete) {
-                        if (!"com.unionpay".equals(target.identity.packageName) || target.identity.userId != 0
-                                || format != 0 || !"Invalid exported view snapshot".equals(incomplete.getMessage())) throw incomplete;
-                        report(target, textFailure(text), started, incomplete);
-                        Arrays.fill(text, (byte) 0); text = null; textWindow = null;
-                        accessibilityWindow = target.identity;
-                        stage = "accessibility";
-                        candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity,
-                                tree, accessibilityLabels(target, tree));
-                        snapshotAt = SystemClock.elapsedRealtime();
-                    }
+                stage = "text-capture";
+                textWindow = target.identity;
+                snapshotAt = SystemClock.elapsedRealtime();
+                text = captureTimed(target, 1, parallel);
+                snapshotAt = captureTimestamp(1, snapshotAt);
+                stage = "text-decode";
+                exported = TextViewDecoder.inspect(text, target.frame.left, target.frame.top);
+                tree = exported.tree;
+                presentation = new PaymentPresentation(tree);
+                candidate = adapter.recognize(target.identity.packageName, appVersion, target.activity, tree, Collections.emptyMap());
+                if (candidate == null) {
+                    report(target, "NO_MATCH", started, null);
+                    return null;
                 }
             }
             if (candidate != null && !candidate.stableIds && candidate.editable == null && exported != null) {
@@ -291,6 +333,8 @@ final class PaymentSnapshots implements AutoCloseable {
             }
             keyCount = candidate.keys.size(); stage = "input-state";
             PaymentSnapshot snapshot = snapshot(target, candidate, tree, text, snapshotAt, credentialVersion, confirming, exported);
+            if (snapshot != null && !snapshot.keys.isEmpty() && CACHED.supports(target))
+                learnedAnchors = nativeAnchors(target, tree, candidate, snapshot);
             report(target, snapshot == null || snapshot.input == PaymentSnapshot.InputState.UNKNOWN
                     ? "INPUT_UNKNOWN" : "READY", started, null);
             return snapshot;
@@ -310,49 +354,182 @@ final class PaymentSnapshots implements AutoCloseable {
         }
     }
 
-    private enum CapturePath { NATIVE, AUTOFILL }
+    private enum CapturePath { NATIVE, AUTOFILL, ACCESSIBILITY, CACHED }
+
+    private interface CaptureProvider {
+        CapturePath path();
+        boolean supports(WorkerBridge.Target target);
+        PaymentSnapshot read(PaymentSnapshots state, WorkerBridge.Target target, long version, long credentialVersion,
+                             boolean confirming, boolean parallel) throws Exception;
+    }
+
+    private static final class NativeCapture implements CaptureProvider {
+        public CapturePath path() { return CapturePath.NATIVE; }
+        public boolean supports(WorkerBridge.Target target) { return CapturePolicy.nativeEnabled(target.identity.packageName); }
+        public PaymentSnapshot read(PaymentSnapshots state, WorkerBridge.Target target, long version, long credentialVersion,
+                                    boolean confirming, boolean parallel) throws Exception {
+            return state.readNative(target, version, credentialVersion, confirming, parallel);
+        }
+    }
+
+    private static final class AutofillCapture implements CaptureProvider {
+        public CapturePath path() { return CapturePath.AUTOFILL; }
+        public boolean supports(WorkerBridge.Target target) { return CapturePolicy.autofillEnabled(target.identity.packageName); }
+        public PaymentSnapshot read(PaymentSnapshots state, WorkerBridge.Target target, long version, long credentialVersion,
+                                    boolean confirming, boolean parallel) {
+            return state.autofill(target, version, credentialVersion);
+        }
+    }
+
+    private static final class AccessibilityCapture implements CaptureProvider {
+        public CapturePath path() { return CapturePath.ACCESSIBILITY; }
+        public boolean supports(WorkerBridge.Target target) {
+            return CapturePolicy.accessibilityEnabled(target.identity.packageName, target.identity.displayId);
+        }
+        public PaymentSnapshot read(PaymentSnapshots state, WorkerBridge.Target target, long version, long credentialVersion,
+                                    boolean confirming, boolean parallel) throws Exception {
+            return state.structuredSnapshot(target, credentialVersion, state.bridge.accessibility(target), path(), confirming);
+        }
+    }
+
+    private static final class CachedCapture implements CaptureProvider {
+        public CapturePath path() { return CapturePath.CACHED; }
+        public boolean supports(WorkerBridge.Target target) {
+            return CapturePolicy.cachedEnabled(target.identity.packageName, target.identity.displayId);
+        }
+        public PaymentSnapshot read(PaymentSnapshots state, WorkerBridge.Target target, long version,
+                                    long credentialVersion, boolean confirming, boolean parallel) throws Exception {
+            String[] builtIn = PaymentResourceAnchors.forTarget(target);
+            if (state.cache != null) {
+                for (String[] anchors : state.cache.lookup(target, version)) {
+                    PaymentSnapshot snapshot = state.readAnchored(target, version, credentialVersion, confirming, anchors);
+                    if (snapshot != null) return snapshot;
+                    if ("ANCHOR_ROOT_PENDING".equals(state.failure)) return null;
+                }
+            }
+            if (builtIn.length != 0) return state.readBuiltIn(target, version, credentialVersion, confirming, builtIn);
+            state.stage = "cache-validation";
+            state.failure = "CACHE_MISS";
+            return null;
+        }
+    }
+
+    private boolean hasControlAnchors(WorkerBridge.Target target, long version) {
+        return CACHED.supports(target) && (PaymentResourceAnchors.forTarget(target).length != 0
+                || cache != null && cache.lookup(target, version).length != 0);
+    }
+
+    private PaymentSnapshot readBuiltIn(WorkerBridge.Target target, long version, long credentialVersion,
+                                        boolean confirming, String[] anchors) throws Exception {
+        PaymentSnapshot snapshot = readAnchored(target, version, credentialVersion, confirming, anchors);
+        builtInAnchors = snapshot != null;
+        return snapshot;
+    }
+
+    private PaymentSnapshot readAnchored(WorkerBridge.Target target, long version, long credentialVersion,
+                                         boolean confirming, String[] anchors) throws Exception {
+        if (!currentWindow(target)) return null;
+        appVersion = version;
+        Bundle result = bridge.cachedControls(target, anchors);
+        if (result != null && result.getBoolean("anchorRootPending")) {
+            stage = "accessibility-window";
+            failure = "ANCHOR_ROOT_PENDING";
+            return null;
+        }
+        return structuredSnapshot(target, credentialVersion, result, CapturePath.CACHED, confirming);
+    }
+
+    private void learn(WorkerBridge.Target target, long version, String[] anchors) {
+        if (cache != null && CACHED.supports(target)) cache.remember(target, version, anchors);
+    }
+
+    private String[] nativeAnchors(WorkerBridge.Target target, ViewTree tree, PaymentAdapter.Candidate candidate,
+                                   PaymentSnapshot snapshot) {
+        Set<String> addresses = new HashSet<>(inputs);
+        addresses.add(candidate.container);
+        addresses.add(candidate.keyboard);
+        for (PaymentSnapshot.Key key : snapshot.keys.values()) addresses.add(key.view);
+        if (snapshot.confirmation != null) addresses.add(snapshot.confirmation.view);
+        Set<String> resources = new LinkedHashSet<>();
+        for (int i = 0; i < tree.nodes.size(); i++) {
+            if (!addresses.contains(tree.nodes.get(i).address)) continue;
+            int node = i;
+            while (node >= 0) {
+                ViewTree.Node current = tree.nodes.get(node);
+                String resource = ControlAnchors.qualified(current.resource, target.identity.packageName);
+                if (resource != null && !resource.startsWith("android:id/")) {
+                    resources.add(resource);
+                    break;
+                }
+                node = current.parent;
+            }
+        }
+        return resources.toArray(new String[0]);
+    }
 
     private static final class CaptureResult {
         final PaymentSnapshots branch;
         final PaymentSnapshot snapshot;
-        final CapturePath path;
+        final CaptureProvider provider;
 
-        CaptureResult(PaymentSnapshots branch, PaymentSnapshot snapshot, CapturePath path) {
+        CaptureResult(PaymentSnapshots branch, PaymentSnapshot snapshot, CaptureProvider provider) {
             this.branch = branch;
             this.snapshot = snapshot;
-            this.path = path;
+            this.provider = provider;
         }
     }
 
     private PaymentSnapshots fork() {
-        PaymentSnapshots branch = new PaymentSnapshots(bridge, context, capture);
+        PaymentSnapshots branch = new PaymentSnapshots(bridge, capture, cache);
         branch.lastInput = lastInput;
         branch.inputRevision = inputRevision;
         branch.textWindow = textWindow;
-        branch.accessibilityWindow = accessibilityWindow;
         return branch;
     }
 
     private CaptureResult captureCandidate(PaymentSnapshots branch, WorkerBridge.Target target, long version,
-                                           long credentialVersion, boolean confirming, CapturePath path, long attempt) throws Exception {
+                                           long credentialVersion, boolean confirming, CaptureProvider provider, long attempt) throws Exception {
+        if (!provider.supports(target)) return null;
+        CapturePath path = provider.path();
         long started = SystemClock.elapsedRealtime();
         logPathStart(attempt, path, started);
         boolean valid = false;
+        String reason = "NO_SNAPSHOT";
+        branch.stage = "capture";
         try {
-            PaymentSnapshot snapshot;
-            if (path == CapturePath.NATIVE) {
-                snapshot = branch.readNative(target, version, credentialVersion, confirming, true);
-            } else {
-                snapshot = branch.autofill(target, credentialVersion);
-                branch.captureMillis = SystemClock.elapsedRealtime() - started;
-            }
-            valid = snapshot != null && (credentialVersion == 0 || snapshot.keys.size() == 10)
-                    && snapshot.credentialVersion == credentialVersion && snapshot.window.equals(target.identity)
-                    && isCurrent(target, snapshot);
-            return valid ? new CaptureResult(branch, snapshot, path) : null;
+            PaymentSnapshot snapshot = provider.read(branch, target, version, credentialVersion, confirming, true);
+            if (provider != NATIVE) branch.captureMillis = SystemClock.elapsedRealtime() - started;
+            if (snapshot == null) reason = "none".equals(branch.failure) ? reason : branch.failure;
+            else if (path == CapturePath.AUTOFILL && credentialVersion != 0 && snapshot.keys.size() != 10) reason = "KEYPAD_UNMAPPED";
+            else if (snapshot.credentialVersion != credentialVersion) reason = "CREDENTIAL_CHANGED";
+            else if (!snapshot.window.equals(target.identity) || !currentWindow(target)) reason = "WINDOW_CHANGED";
+            else if (!fresh(snapshot)) reason = "STALE_SNAPSHOT";
+            else valid = true;
+            if (valid && (path != CapturePath.CACHED || branch.builtInAnchors)) learn(target, version, branch.learnedAnchors);
+            return valid ? new CaptureResult(branch, snapshot, provider) : null;
+        } catch (Exception error) {
+            reason = error.getClass().getSimpleName();
+            throw error;
         } finally {
-            logPathEnd(attempt, path, started, valid);
+            if (path == CapturePath.AUTOFILL) publishAutofill(branch, attempt, valid);
+            logPathEnd(attempt, path, started, valid, valid ? branch.anchorSource(path)
+                    : " app=" + target.identity.packageName + " stage=" + branch.stage + " reason=" + reason);
         }
+    }
+
+    private synchronized void publishAutofill(PaymentSnapshots branch, long attempt, boolean valid) {
+        if (branch.weChatAutofillTree != null && (weChatAutofillTree == null
+                || branch.weChatAutofillTree.optLong("sampledAtMs") >= weChatAutofillTree.optLong("sampledAtMs"))) {
+            weChatAutofillTree = branch.weChatAutofillTree;
+        }
+        if (attempt < lastAutofillAttempt) return;
+        org.json.JSONObject sample = branch.lastWeChatAutofill;
+        if (sample == null) sample = new org.json.JSONObject();
+        try {
+            String outcome = "none".equals(branch.failure) ? valid ? "READY" : "WINDOW_CHANGED" : branch.failure;
+            lastWeChatAutofill = sample.put("sampledAtMs", System.currentTimeMillis()).put("outcome", outcome);
+            lastAutofillAttempt = attempt;
+        } catch (org.json.JSONException ignored) { }
     }
 
     private static void logPathStart(long attempt, CapturePath path, long started) {
@@ -360,33 +537,57 @@ final class PaymentSnapshots implements AutoCloseable {
                 + " elapsedRealtimeMs=" + started);
     }
 
-    private static void logPathEnd(long attempt, CapturePath path, long started, boolean valid) {
+    private static void logPathEnd(long attempt, CapturePath path, long started, boolean valid, String detail) {
         Log.i("FingerprintPay", "FP320-PARALLEL-END attempt=" + attempt + " path=" + path
-                + " elapsedMs=" + (SystemClock.elapsedRealtime() - started) + " valid=" + valid);
+                + " elapsedMs=" + (SystemClock.elapsedRealtime() - started) + " valid=" + valid + detail);
     }
 
     private boolean isCurrent(WorkerBridge.Target target, PaymentSnapshot snapshot) {
-        WorkerBridge.Target current = bridge.target();
-        return current != null && target.identity.equals(current.identity)
-                && SystemClock.elapsedRealtime() - snapshot.capturedAt <= PaymentSessionEngine.MAX_SNAPSHOT_AGE_MS;
+        return currentWindow(target) && fresh(snapshot);
     }
 
+    private boolean currentWindow(WorkerBridge.Target target) {
+        WorkerBridge.Target current = bridge.target();
+        return current != null && target.identity.equals(current.identity);
+    }
+
+    private static boolean fresh(PaymentSnapshot snapshot) {
+        return SystemClock.elapsedRealtime() - snapshot.capturedAt <= PaymentSessionEngine.MAX_SNAPSHOT_AGE_MS;
+    }
     private PaymentSnapshot readParallel(WorkerBridge.Target target, long version, long credentialVersion,
                                          boolean confirming) throws Exception {
         long started = SystemClock.elapsedRealtime();
         boolean pinned = target.identity.equals(parallelWindow);
         // Before password delivery, validate the same provider's control identities.
-        CaptureResult result = race(target, version, credentialVersion, confirming, pinned ? parallelPath : null);
-        if (result == null || !isCurrent(target, result.snapshot)) return null;
+        CaptureResult result;
+        if (AUTOFILL.supports(target) && !NATIVE.supports(target) && !ACCESSIBILITY.supports(target)
+                && !hasControlAnchors(target, version)) {
+            PaymentSnapshots branch = fork();
+            result = captureCandidate(branch, target, version, credentialVersion, confirming, AUTOFILL, ++captureAttempt);
+            boolean current = result != null && isCurrent(target, result.snapshot);
+            String outcome = branch.failure;
+            if ("none".equals(outcome)) outcome = current ? "READY" : "WINDOW_CHANGED";
+            if (!current) {
+                stage = "autofill-unavailable";
+                failure = outcome;
+                inputState = "UNKNOWN";
+                keyCount = captureBytes = 0;
+                duration = captureMillis = SystemClock.elapsedRealtime() - started;
+                parseMillis = 0;
+                return null;
+            }
+        } else {
+            result = race(target, version, credentialVersion, confirming, pinned ? parallelPath : null);
+            if (result == null || !isCurrent(target, result.snapshot)) return null;
+        }
 
         parallelWindow = target.identity;
-        parallelPath = result.path;
+        parallelPath = result.provider;
         appVersion = version;
         PaymentSnapshots branch = result.branch;
         lastInput = branch.lastInput;
         inputRevision = branch.inputRevision;
         textWindow = branch.textWindow;
-        accessibilityWindow = branch.accessibilityWindow;
         inputs = branch.inputs;
         presentation = branch.presentation;
         stage = branch.stage;
@@ -397,12 +598,20 @@ final class PaymentSnapshots implements AutoCloseable {
         keyCount = branch.keyCount;
         duration = SystemClock.elapsedRealtime() - started;
         parseMillis = Math.max(0, duration - captureMillis);
-        if (!pinned) Log.i("FingerprintPay", "FP320-PARALLEL-READY path=" + result.path + " elapsedMs=" + duration);
+        if (!pinned) Log.i("FingerprintPay", "FP320-PARALLEL-READY path="
+                + (branch.cachedAutofill ? "CACHED transport=AUTOFILL" : result.provider.path()) + " elapsedMs=" + duration
+                + branch.anchorSource(result.provider.path()));
         return result.snapshot;
     }
 
+    private String anchorSource(CapturePath path) {
+        if (cachedAutofill) return " cacheAnchors=true anchors=learned";
+        if (path == CapturePath.CACHED) return builtInAnchors ? " anchors=builtin" : " anchors=learned";
+        return "";
+    }
+
     private ThreadPoolExecutor parallelPool() {
-        if (parallelPool == null) parallelPool = new ThreadPoolExecutor(0, 4, 30, TimeUnit.SECONDS,
+        if (parallelPool == null) parallelPool = new ThreadPoolExecutor(0, 8, 30, TimeUnit.SECONDS,
                 new SynchronousQueue<>(), work -> {
                     Thread thread = new Thread(work, "FingerprintPay-parallel-capture");
                     thread.setDaemon(true);
@@ -412,66 +621,240 @@ final class PaymentSnapshots implements AutoCloseable {
     }
 
     private CaptureResult race(WorkerBridge.Target target, long version, long credentialVersion, boolean confirming,
-                               CapturePath required) throws Exception {
+                               CaptureProvider required) throws Exception {
         long attempt = ++captureAttempt;
+        if (required != null && required != CACHED)
+            return captureCandidate(fork(), target, version, credentialVersion, confirming, required, attempt);
+        boolean preferAnchors = PaymentResourceAnchors.preferForTarget(target);
+        boolean triedAnchors = required == CACHED || preferAnchors && hasControlAnchors(target, version);
+        if (triedAnchors && preferAnchors) {
+            for (int i = 0; i < 2; i++) {
+                if (!currentWindow(target)) return null;
+                if (i > 0) attempt = ++captureAttempt;
+                PaymentSnapshots branch = fork();
+                try {
+                    CaptureResult current = captureCandidate(branch, target, version, credentialVersion, confirming, CACHED, attempt);
+                    if (current != null) return current;
+                } catch (InterruptedException interrupted) {
+                    throw interrupted;
+                } catch (Exception unavailable) {
+                    break;
+                }
+                if (!"ANCHOR_ROOT_PENDING".equals(branch.failure)) break;
+            }
+            if (!currentWindow(target)) return null;
+            attempt = ++captureAttempt;
+        } else if (required == CACHED) {
+            CaptureResult current = captureCandidate(fork(), target, version, credentialVersion, confirming, CACHED, attempt);
+            if (current != null) return current;
+            attempt = ++captureAttempt;
+        }
         ExecutorCompletionService<CaptureResult> completion = new ExecutorCompletionService<>(parallelPool());
-        PaymentSnapshots fast = fork(), nativeCapture = fork();
         // Let a started export drain within its bridge deadline so a fast result cannot truncate it.
-        Future<CaptureResult> original = completion.submit(() ->
-                captureCandidate(nativeCapture, target, version, credentialVersion, confirming, CapturePath.NATIVE, attempt));
-        Future<CaptureResult> af = completion.submit(() ->
-                captureCandidate(fast, target, version, credentialVersion, confirming, CapturePath.AUTOFILL, attempt));
-        Future<CaptureResult> expected = required == CapturePath.AUTOFILL ? af : original;
+        Future<CaptureResult> original = null;
+        int submitted = 0;
+        for (CaptureProvider provider : PROVIDERS) {
+            if (!provider.supports(target)) continue;
+            if (provider == CACHED && (triedAnchors || !hasControlAnchors(target, version))) continue;
+            Future<CaptureResult> job = submit(completion, target, version, credentialVersion, confirming, provider, attempt);
+            if (provider == NATIVE) original = job;
+            if (job != null) submitted++;
+        }
         ExecutionException nativeFailure = null;
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < submitted; i++) {
             Future<CaptureResult> finished = completion.take();
-            if (required != null && finished != expected) continue;
             try {
                 CaptureResult candidate = finished.get();
                 if (candidate != null && isCurrent(target, candidate.snapshot)) return candidate;
             } catch (ExecutionException unavailable) {
                 if (finished == original) nativeFailure = unavailable;
             }
-            if (required != null) break;
         }
         if (nativeFailure != null) throw nativeFailure;
         return null;
     }
 
-    private PaymentSnapshot autofill(WorkerBridge.Target target, long credentialVersion) {
+    private Future<CaptureResult> submit(ExecutorCompletionService<CaptureResult> completion,
+                                         WorkerBridge.Target target, long version, long credentialVersion,
+                                         boolean confirming, CaptureProvider provider, long attempt) {
+        PaymentSnapshots branch = fork();
         try {
-            Bundle snapshot = bridge.weChatAutofill(target);
-            if (snapshot == null) return null;
-            Rect keyboard = snapshot.getParcelable("keyboard");
-            String input = "autofill-input-" + snapshot.getString("inputId").replace(':', '-');
-            String container = "autofill-keyboard-" + snapshot.getString("keyboardId").replace(':', '-');
-            int length = snapshot.getInt("length", -1);
-            if (keyboard == null || length < 0 || length > 6) return null;
-            Map<Character, PaymentSnapshot.Key> keys = new java.util.HashMap<>();
-            for (char digit = '0'; digit <= '9'; digit++) {
-                Rect key = snapshot.getParcelable(Character.toString(digit));
-                if (key == null) return null;
-                keys.put(digit, new PaymentSnapshot.Key(container + "-" + digit, key.left, key.top, key.right, key.bottom));
-            }
-            String identity = target.identity.windowId + ":" + input;
-            long revision = identity.equals(lastInput) ? inputRevision : inputRevision + 1;
-            PaymentSnapshot.InputState state = length == 0 ? PaymentSnapshot.InputState.EMPTY : PaymentSnapshot.InputState.NONEMPTY;
-            PaymentSnapshot result = new PaymentSnapshot(target.identity, container, SystemClock.elapsedRealtime(), revision,
-                    credentialVersion, state, keys, true, false, length, PaymentSnapshot.KeyCadence.VERIFIED_NATIVE,
-                    new PaymentSnapshot.Key(container, keyboard.left, keyboard.top, keyboard.right, keyboard.bottom));
-            lastInput = identity;
-            inputRevision = revision;
-            inputs = Collections.singleton(input);
-            Set<String> controls = new HashSet<>(inputs);
-            controls.add(container);
-            presentation = new PaymentPresentation(controls);
-            stage = "autofill-ready";
-            inputState = state.name();
-            keyCount = keys.size();
-            return result;
-        } catch (Exception unavailable) {
+            return completion.submit(() -> captureCandidate(branch, target, version, credentialVersion, confirming, provider, attempt));
+        } catch (java.util.concurrent.RejectedExecutionException busy) {
             return null;
         }
+    }
+
+    private PaymentSnapshot autofill(WorkerBridge.Target target, long version, long credentialVersion) {
+        stage = "autofill-callback";
+        failure = "NO_SNAPSHOT";
+        try {
+            String[] anchors = autofillAnchors(target, version);
+            Bundle snapshot;
+            try {
+                snapshot = anchors == null ? bridge.weChatAutofill(target) : bridge.weChatAutofill(target, anchors);
+            } catch (IllegalStateException unavailable) {
+                if (anchors == null || !currentWindow(target)) throw unavailable;
+                snapshot = bridge.weChatAutofill(target);
+            }
+            if (snapshot == null) return null;
+            cachedAutofill = snapshot.getBoolean("validatedAnchors");
+            stage = "autofill-controls";
+            Bundle geometry = snapshot.getBundle("paymentGeometry");
+            if (geometry != null) {
+                lastWeChatAutofill = new org.json.JSONObject()
+                        .put("inputMatch", geometry.getString("inputMatch"))
+                        .put("passwordCandidates", geometry.getInt("passwordCandidates"))
+                        .put("candidateAutofillIdPresent", geometry.getBoolean("candidateAutofillIdPresent"))
+                        .put("candidateFocused", geometry.getBoolean("candidateFocused"))
+                        .put("candidateInputType", geometry.getInt("candidateInputType"))
+                        .put("candidateTextValuePresent", geometry.getBoolean("candidateTextValuePresent"))
+                        .put("keyboardUntransformed", geometry.getBoolean("keyboardUntransformed"))
+                        .put("inputBounds", geometry.getString("inputBounds"))
+                        .put("keyboardBounds", geometry.getString("keyboardBounds"))
+                        .put("windowBounds", geometry.getString("windowBounds"));
+            }
+            if (snapshot.containsKey("autofillTree")) {
+                weChatAutofillTree = new org.json.JSONObject()
+                        .put("sampledAtMs", snapshot.getLong("treeTimeMs"))
+                        .put("truncated", snapshot.getBoolean("treeTruncated"))
+                        .put("mappedKeys", snapshot.getInt("treeMappedKeys"))
+                        .put("inputMatch", snapshot.getString("treeInputMatch"))
+                        .put("columns", snapshot.getString("treeColumns", "parent,className,resourceId,autofillType"))
+                        .put("windowColumns", snapshot.getString("treeWindowColumns"))
+                        .put("windows", snapshot.getString("treeWindows"))
+                        .put("flagBits", snapshot.getString("treeFlagBits"))
+                        .put("rows", snapshot.getString("autofillTree"));
+            }
+            if (snapshot.getBoolean("incomplete")) {
+                failure = "INCOMPLETE_CONTROLS";
+                if (lastWeChatAutofill == null) lastWeChatAutofill = new org.json.JSONObject();
+                lastWeChatAutofill.put("visitedNodes", snapshot.getInt("visitedNodes"))
+                        .put("mappedKeys", snapshot.getInt("mappedKeys"))
+                        .put("keyboardIdentified", snapshot.getBoolean("keyboardIdentified"))
+                        .put("inputIdentified", snapshot.getBoolean("inputIdentified"))
+                        .put("inputLengthKnown", snapshot.getBoolean("inputLengthKnown"))
+                        .put("ambiguous", snapshot.getBoolean("ambiguous"));
+                return null;
+            }
+            return structuredSnapshot(target, credentialVersion, snapshot, CapturePath.AUTOFILL, false);
+        } catch (Exception unavailable) {
+            failure = unavailable.getClass().getSimpleName();
+            return null;
+        }
+    }
+
+    private String[] autofillAnchors(WorkerBridge.Target target, long version) {
+        if (cache == null || !CACHED.supports(target)) return null;
+        Set<String> names = new LinkedHashSet<>();
+        for (String[] variant : cache.lookup(target, version)) {
+            for (String name : variant) if (names.size() < ControlAnchors.MAX_ANCHORS) names.add(name);
+        }
+        return names.size() < 2 ? null : names.toArray(new String[0]);
+    }
+
+    private PaymentSnapshot structuredSnapshot(WorkerBridge.Target target, long credentialVersion, Bundle snapshot,
+                                                CapturePath path, boolean confirming) {
+        failure = snapshot == null ? "NO_SNAPSHOT" : "INVALID_SNAPSHOT";
+        if (snapshot == null) return null;
+        stage = "snapshot-controls";
+        String provider = path == CapturePath.AUTOFILL ? "autofill" : "accessibility";
+        String inputId = snapshot.getString("inputId"), keyboardId = snapshot.getString("keyboardId");
+        Rect keyboard = snapshot.getParcelable("keyboard");
+        int length = snapshot.getInt("length", -1);
+        boolean editable = path != CapturePath.AUTOFILL && snapshot.getBoolean("editable");
+        boolean opaqueUnionPay = length == -1 && path == CapturePath.CACHED && appVersion == 3721
+                && PaymentResourceAnchors.unionPay(target) && snapshot.getBoolean("verifiedOpaquePin");
+        if (inputId == null || keyboardId == null || keyboard == null || keyboard.isEmpty()
+                || !target.frame.contains(keyboard) || length < 0 && !opaqueUnionPay || (!editable && length > 6)
+                || editable && (confirming ? length == 0 : length != 0)) return null;
+        String input = provider + "-input-" + inputId.replace(':', '-');
+        String container = provider + "-keyboard-" + keyboardId.replace(':', '-');
+        Map<Character, PaymentSnapshot.Key> keys;
+        PaymentSnapshot.Key confirmation = null;
+        if (editable) {
+            Rect button = snapshot.getParcelable("confirmation");
+            String id = snapshot.getString("confirmationId");
+            if (id == null || button == null || button.isEmpty() || !target.frame.contains(button)
+                    || Rect.intersects(button, keyboard)) return null;
+            confirmation = bounds(provider + "-confirm-" + id, button);
+            keys = EditableKeys.mapping(input);
+        } else if (snapshot.containsKey("geometryKeys")) {
+            if (!JdPaymentAdapter.textSnapshot(target.identity.packageName, target.activity)) return null;
+            keys = geometricKeys(snapshot, container, keyboard);
+            if (keys == null) return null;
+        } else {
+            keys = new java.util.HashMap<>();
+            String[] ids = snapshot.getStringArray("keyIds");
+            if (path != CapturePath.AUTOFILL && (ids == null || ids.length != 10)) return null;
+            for (char digit = '0'; digit <= '9'; digit++) {
+                Rect key = snapshot.getParcelable(Character.toString(digit));
+                if (key == null || key.isEmpty() || !keyboard.contains(key)) return null;
+                String id = ids == null ? Character.toString(digit) : ids[digit - '0'];
+                if (id == null) return null;
+                keys.put(digit, bounds(container + "-" + id, key));
+            }
+            if ("com.unionpay".equals(target.identity.packageName)) {
+                Rect delete = snapshot.getParcelable("keypadDelete");
+                if (delete == null || delete.isEmpty() || !keyboard.contains(delete)) return null;
+                PaymentSnapshot.Key backspace = bounds(container + "-delete", delete);
+                java.util.ArrayList<PaymentSnapshot.Key> all = new java.util.ArrayList<>(keys.values());
+                all.add(backspace);
+                if (NumericKeypadLayout.map(all, bounds(container, keyboard), backspace) == null) return null;
+            }
+        }
+        String identity = target.identity.windowId + ":" + input;
+        long revision = identity.equals(lastInput) ? inputRevision : inputRevision + 1;
+        PaymentSnapshot.InputState state = opaqueUnionPay ? PaymentSnapshot.InputState.UNKNOWN
+                : length == 0 ? PaymentSnapshot.InputState.EMPTY : PaymentSnapshot.InputState.NONEMPTY;
+        PaymentSnapshot result = new PaymentSnapshot(target.identity, container, SystemClock.elapsedRealtime(), revision,
+                credentialVersion, state, keys, target.frame.height() > target.frame.width(), false, length,
+                editable ? PaymentSnapshot.KeyCadence.EDITABLE
+                        : opaqueUnionPay ? PaymentSnapshot.KeyCadence.CONSERVATIVE : PaymentSnapshot.KeyCadence.VERIFIED_NATIVE,
+                bounds(container, keyboard), confirmation);
+        lastInput = identity;
+        inputRevision = revision;
+        inputs = Collections.singleton(input);
+        Set<String> controls = new HashSet<>(inputs);
+        controls.add(container);
+        presentation = new PaymentPresentation(controls);
+        stage = provider + "-ready";
+        failure = "none";
+        inputState = state.name();
+        keyCount = keys.size();
+        learnedAnchors = snapshot.getStringArray("controlAnchors");
+        return result;
+    }
+
+    private static PaymentSnapshot.Key bounds(String id, Rect area) {
+        return new PaymentSnapshot.Key(id, area.left, area.top, area.right, area.bottom);
+    }
+
+    private static Map<Character, PaymentSnapshot.Key> geometricKeys(Bundle snapshot, String container, Rect keyboard) {
+        java.util.ArrayList<Rect> areas = snapshot.getParcelableArrayList("geometryKeys");
+        java.util.ArrayList<String> ids = snapshot.getStringArrayList("geometryKeyIds");
+        java.util.ArrayList<String> labels = snapshot.getStringArrayList("geometryLabels");
+        int delete = snapshot.getInt("geometryDelete", -1);
+        if (areas == null || ids == null || labels == null || areas.size() != 11
+                || ids.size() != areas.size() || labels.size() != areas.size() || delete < 0 || delete >= areas.size())
+            return null;
+        java.util.ArrayList<PaymentSnapshot.Key> keys = new java.util.ArrayList<>();
+        Map<String, String> observed = new java.util.HashMap<>();
+        for (int i = 0; i < areas.size(); i++) {
+            Rect area = areas.get(i);
+            if (area == null || area.isEmpty() || !keyboard.contains(area) || ids.get(i) == null || labels.get(i) == null)
+                return null;
+            PaymentSnapshot.Key key = bounds(container + "-" + ids.get(i), area);
+            if (observed.put(key.view, labels.get(i)) != null) return null;
+            keys.add(key);
+        }
+        Map<Character, PaymentSnapshot.Key> digits = NumericKeypadLayout.map(keys, bounds(container, keyboard), keys.get(delete));
+        if (digits == null) return null;
+        for (Map.Entry<Character, PaymentSnapshot.Key> digit : digits.entrySet()) {
+            String label = observed.get(digit.getValue().view);
+            if (!label.isEmpty() && !label.equals(digit.getKey().toString())) return null;
+        }
+        return digits;
     }
 
     private byte[] captureTimed(WorkerBridge.Target target, int format, boolean parallel) throws Exception {
@@ -494,6 +877,7 @@ final class PaymentSnapshots implements AutoCloseable {
     }
 
     private void report(WorkerBridge.Target target, String code, long started, Exception error) {
+        if (error == null && !"READY".equals(code)) failure = code;
         long now = SystemClock.elapsedRealtime();
         String outcome = code + ":" + stage;
         if (target.token.equals(reportedWindow) && outcome.equals(reportedCode)
@@ -505,12 +889,6 @@ final class PaymentSnapshots implements AutoCloseable {
                 + " elapsedMs=" + (now - started) + " captureMs=" + captureMillis + " captureBytes=" + captureBytes;
         if (error == null) Log.i("FingerprintPay", detail);
         else Log.w("FingerprintPay", detail + " error=" + error.getClass().getSimpleName());
-    }
-    private Map<String, Character> accessibilityLabels(WorkerBridge.Target target, ViewTree tree) throws IOException {
-        Map<String, Character> labels = UnionPayAccessibility.labels(context, tree);
-        WorkerBridge.Target current = bridge.target();
-        if (current == null || !target.identity.equals(current.identity)) throw new IOException("UnionPay window changed during accessibility read");
-        return labels;
     }
     private PaymentSnapshot missing(WorkerBridge.Target target, PaymentAdapter.Candidate candidate, long started) {
         inputs = candidate.editable == null ? Collections.emptySet() : Collections.singleton(candidate.editable);
@@ -541,7 +919,7 @@ final class PaymentSnapshots implements AutoCloseable {
                 || JdPaymentAdapter.password(node.type)
                 || flybird && (node.type.endsWith("EditText") || node.type.endsWith(".FBBorderInput")) || "input_et_password".equals(id))) inputs.add(node.address);
         }
-        if (JdPaymentAdapter.embeddedCashier(target.identity.packageName, appVersion, target.activity)
+        if (JdPaymentAdapter.embeddedCashier(target.identity.packageName, target.activity)
                 && exported != null && exported.inputLengths.containsKey(candidate.container)) {
             inputs.clear();
             inputs.add(candidate.container);

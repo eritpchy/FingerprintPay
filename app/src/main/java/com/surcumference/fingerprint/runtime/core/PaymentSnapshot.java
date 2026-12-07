@@ -131,4 +131,67 @@ public final class PaymentSnapshot {
                 && java.util.Objects.equals(confirmation, other.confirmation) && input == other.input && inputLength == other.inputLength && keys.equals(other.keys)
                 && portrait == other.portrait && floating == other.floating;
     }
+
+    public boolean canRefreshAfterAuthentication(PaymentSnapshot other) {
+        if (other == null || !window.equals(other.window) || credentialVersion != other.credentialVersion
+                || inputLength != 0 || other.inputLength != 0
+                || portrait != other.portrait || floating != other.floating)
+            return false;
+        if (cadence == KeyCadence.EDITABLE || other.cadence == KeyCadence.EDITABLE) {
+            return samePage(other) && keyboard != null && other.keyboard != null && keyboard.view.equals(other.keyboard.view)
+                    && confirmation != null && other.confirmation != null && confirmation.view.equals(other.confirmation.view)
+                    && keys.equals(other.keys) && !other.confirmation.overlaps(other.keyboard)
+                    && sameOrder(confirmation, keyboard, other.confirmation, other.keyboard);
+        }
+        return completeNumericKeypad() && other.completeNumericKeypad();
+    }
+
+    private boolean completeNumericKeypad() {
+        if (keys.size() != 10) return false;
+        for (char digit = '0'; digit <= '9'; digit++) {
+            Key key = keys.get(digit);
+            if (key == null || keyboard != null && (key.left < keyboard.left || key.right > keyboard.right
+                    || key.top < keyboard.top || key.bottom > keyboard.bottom)) return false;
+        }
+        return true;
+    }
+
+    public boolean sameRelativePaymentLayout(PaymentSnapshot other) {
+        if (!canRefreshAfterAuthentication(other)) return false;
+        if (cadence == KeyCadence.EDITABLE) return true;
+        for (char digit = '0'; digit <= '9'; digit++) {
+            Key before = keys.get(digit), after = other.keys.get(digit);
+            for (char next = (char)(digit + 1); next <= '9'; next++) {
+                if (!sameOrder(before, keys.get(next), after, other.keys.get(next))) return false;
+            }
+        }
+        return true;
+    }
+
+    public boolean stillCoversControlCenters(PaymentSnapshot latest) {
+        if (!sameRelativePaymentLayout(latest)) return false;
+        if (cadence == KeyCadence.EDITABLE) return coversCenter(confirmation, latest.confirmation);
+        for (Map.Entry<Character, Key> entry : keys.entrySet()) {
+            if (!coversCenter(entry.getValue(), latest.keys.get(entry.getKey()))) return false;
+        }
+        return true;
+    }
+
+    private static boolean coversCenter(Key before, Key after) {
+        int x = after.left + (after.right - after.left) / 2, y = after.top + (after.bottom - after.top) / 2;
+        return x >= before.left && x < before.right && y >= before.top && y < before.bottom;
+    }
+
+    private static boolean sameOrder(Key first, Key next, Key current, Key currentNext) {
+        return !reversed(first.left, first.right, next.left, next.right,
+                         current.left, current.right, currentNext.left, currentNext.right)
+                && !reversed(first.top, first.bottom, next.top, next.bottom,
+                             current.top, current.bottom, currentNext.top, currentNext.bottom);
+    }
+
+    private static boolean reversed(int left, int right, int nextLeft, int nextRight,
+                                    int currentLeft, int currentRight, int currentNextLeft, int currentNextRight) {
+        return right <= nextLeft && currentNextRight <= currentLeft
+                || nextRight <= left && currentRight <= currentNextLeft;
+    }
 }

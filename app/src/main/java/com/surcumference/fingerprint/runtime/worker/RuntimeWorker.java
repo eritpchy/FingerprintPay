@@ -46,7 +46,7 @@ public final class RuntimeWorker implements AutoCloseable {
         thread = new HandlerThread("FingerprintPay-worker", android.os.Process.THREAD_PRIORITY_BACKGROUND); thread.start();
         handler = new Handler(thread.getLooper());
         bridge = new WorkerBridge(owner, handler, this::invalidate);
-        payment = new PaymentWorker(context, handler, owner, bridge, settings, credentials);
+        payment = new PaymentWorker(context, handler, owner, bridge, settings, credentials, directory);
         enrollment = new EnrollmentSession(bridge, new EnrollmentCredentials(context, owner, credentials, settings::enabled, true),
                 new EnrollmentSession.Queue() {
                     @Override public boolean post(Runnable work, long delay) { return handler.postDelayed(work, delay); }

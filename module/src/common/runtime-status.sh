@@ -3,6 +3,36 @@ MODDIR=/data/adb/modules/zygisk-module-xfingerprint-pay-all
 NEXT=/data/adb/modules/zygisksu
 REZYGISK=/data/adb/modules/rezygisk
 UPDATE=/data/adb/modules_update/zygisk-module-xfingerprint-pay-all
+INSTALLATION_KEY=fingerprintpay_zygisk_install_boot
+
+publish_installation() {
+  boot=$(settings get global boot_count 2>/dev/null) || return 1
+  case "$boot" in ''|*[!0-9]*) return 1 ;; esac
+  settings put global "$INSTALLATION_KEY" "$boot" >/dev/null 2>&1
+}
+
+xposed_installation() {
+  users=$(pm list users) || return 1
+  users=$(printf '%s\n' "$users" | sed -n 's/^[[:space:]]*UserInfo{\([0-9][0-9]*\):.*/\1/p')
+  [ -n "$users" ] || return 1
+  apk=com.surcumference.fingerprintpay
+  unavailable=false
+  for user in $users; do
+    packages=$(pm list packages --user "$user" "$apk" 2>/dev/null) || { unavailable=true; continue; }
+    if printf '%s\n' "$packages" | grep -qxF "package:$apk"; then
+      printf 'installed\n'
+      return
+    fi
+  done
+  [ "$unavailable" = false ] || return 1
+  printf 'absent\n'
+}
+
+case "${1:-}" in
+  publish-installation) publish_installation; exit $? ;;
+  clear-installation) settings delete global "$INSTALLATION_KEY" >/dev/null 2>&1; exit $? ;;
+  xposed-installation) xposed_installation; exit $? ;;
+esac
 
 bounded() {
   command -v timeout >/dev/null 2>&1 || return 127
@@ -193,7 +223,11 @@ if [ "$1" = target ]; then
   target_user=$3
 fi
 if [ "$1" = watch ]; then
+  installation_published=false
   while [ -f "$MODDIR/module.prop" ]; do
+    if [ "$installation_published" = false ] && [ ! -f "$MODDIR/remove" ] && publish_installation; then
+      installation_published=true
+    fi
     probe
     update_card
     sleep 15

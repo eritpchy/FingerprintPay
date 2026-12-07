@@ -44,6 +44,39 @@ public final class SystemWindowAccess {
         }
     }
 
+    private static Object activityRecord(Object state) throws ReflectiveOperationException {
+        try { return Reflection.field(state, "mActivityRecord"); }
+        catch (NoSuchFieldException legacy) {
+            try {
+                Object token = Reflection.field(state, "mAppToken");
+                return token == null ? null : Reflection.field(token, "mActivityRecord");
+            } catch (NoSuchFieldException unavailable) { return null; }
+        }
+    }
+
+    private static long departureTime(Object activity) throws ReflectiveOperationException {
+        // Android can complete a pause without scheduling its timeout.
+        return Math.max(activityTime(activity, "pauseTime"), activityTime(activity, "topResumedStateLossTime"));
+    }
+
+    private static long activityTime(Object activity, String field) throws ReflectiveOperationException {
+        if (activity == null) return -1;
+        try {
+            Object value = Reflection.field(activity, field);
+            return value instanceof Long && (Long) value >= 0 ? (Long) value : -1;
+        } catch (NoSuchFieldException unavailable) { return -1; }
+    }
+
+    private static boolean inactiveActivity(Object activity) throws ReflectiveOperationException {
+        if (activity == null) return false;
+        try { if (Boolean.TRUE.equals(Reflection.field(activity, "finishing"))) return true; }
+        catch (NoSuchFieldException unavailable) { }
+        try {
+            Object state = Reflection.call(activity, "getState");
+            return state instanceof Enum<?> && !"RESUMED".equals(((Enum<?>) state).name());
+        } catch (NoSuchMethodException unavailable) { return false; }
+    }
+
     public static final class Window {
         public final String packageName;
         public final String activity;
@@ -52,19 +85,30 @@ public final class SystemWindowAccess {
         public final IInterface client;
         public final IBinder token;
         private final Rect frame;
+        private final long departureTime;
 
-        private Window(String packageName, String activity, int uid, int displayId, int taskId, IInterface client, Rect frame, boolean protectTouch) {
+        private Window(String packageName, String activity, int uid, int displayId, int taskId, IInterface client,
+                       Rect frame, boolean protectTouch, long departureTime) {
             this.packageName = packageName; this.uid = uid; this.displayId = displayId; this.taskId = taskId;
             this.activity = activity; this.protectTouch = protectTouch;
             this.client = client; this.token = client.asBinder(); this.frame = new Rect(frame);
+            this.departureTime = departureTime;
         }
 
         public Rect frame() { return new Rect(frame); }
 
         public boolean sameTarget(Window other) {
-            return other != null && token.equals(other.token) && packageName.equals(other.packageName)
-                    && activity.equals(other.activity) && uid == other.uid && displayId == other.displayId && taskId == other.taskId
+            return sameActivityWindow(other) && departureTime == other.departureTime
                     && protectTouch == other.protectTouch && frame.equals(other.frame);
+        }
+
+        boolean resumedAfter(Window previous) {
+            return sameActivityWindow(previous) && previous.departureTime >= 0 && departureTime > previous.departureTime;
+        }
+
+        private boolean sameActivityWindow(Window other) {
+            return other != null && token.equals(other.token) && packageName.equals(other.packageName)
+                    && activity.equals(other.activity) && uid == other.uid && displayId == other.displayId && taskId == other.taskId;
         }
     }
 
@@ -135,9 +179,9 @@ public final class SystemWindowAccess {
             Rect frame = windowFrame(state);
             if (uid % 100000 < 10000 || taskId < 0 || displayId < 0 || frame.isEmpty()) return null;
             String activity = String.valueOf(attrs.getTitle());
-            Object record = null;
+            Object record = activityRecord(state);
+            if (inactiveActivity(record)) return null;
             try {
-                record = Reflection.field(state, "mActivityRecord");
                 Object component = record == null ? null : Reflection.field(record, "mActivityComponent");
                 if (component instanceof android.content.ComponentName) activity = ((android.content.ComponentName) component).getClassName();
             } catch (NoSuchFieldException legacy) { }
@@ -158,7 +202,7 @@ public final class SystemWindowAccess {
                 }
             }
             result = new Window(attrs.packageName, activity, uid, displayId, taskId, client, frame,
-                    fullScreen && frame.height() > frame.width());
+                    fullScreen && frame.height() > frame.width(), departureTime(record));
         }
         String[] owners = context.getPackageManager().getPackagesForUid(result.uid);
         if (owners == null || owners.length != 1 || !result.packageName.equals(owners[0])) return null;
@@ -181,11 +225,15 @@ public final class SystemWindowAccess {
             Object state = focusedStateLocked();
             if (state == null) return false;
             WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) Reflection.field(state, "mAttrs");
-            if (!"com.android.systemui".equals(attrs.packageName) || !"BiometricPrompt".contentEquals(attrs.getTitle())) return false;
+            if (!isBiometricPrompt(attrs)) return false;
             uid = ownerUid(state);
         }
         String[] owners = context.getPackageManager().getPackagesForUid(uid);
         return owners != null && java.util.Arrays.asList(owners).contains("com.android.systemui");
+    }
+
+    private static boolean isBiometricPrompt(WindowManager.LayoutParams attrs) {
+        return "com.android.systemui".equals(attrs.packageName) && "BiometricPrompt".contentEquals(attrs.getTitle());
     }
 
     public boolean biometricPromptPresent(int display) throws ReflectiveOperationException {
@@ -230,6 +278,32 @@ public final class SystemWindowAccess {
         synchronized (lock) {
             Object map = Reflection.field(service, "mWindowMap");
             return Boolean.TRUE.equals(Reflection.call(map, "containsKey", new Class<?>[]{Object.class}, window.token));
+        }
+    }
+
+    boolean attemptEnded(Window window) throws ReflectiveOperationException {
+        synchronized (lock) {
+            java.util.Map<?, ?> map = (java.util.Map<?, ?>) Reflection.field(service, "mWindowMap");
+            Object state = map.get(window.token);
+            if (state == null || ownerUid(state) != window.uid) return true;
+            Object activity = activityRecord(state);
+            if (inactiveActivity(activity)) return true;
+            Object foreground = paymentStateLocked();
+            if (activity == null || foreground == null || foreground == state
+                    || ((Number) Reflection.call(foreground, "getDisplayId")).intValue() != window.displayId
+                    || ownerUid(foreground) / 100000 != window.uid / 100000) return false;
+            Object foregroundActivity = activityRecord(foreground);
+            return foregroundActivity != null && foregroundActivity != activity && !inactiveActivity(foregroundActivity);
+        }
+    }
+
+    boolean activityUnchanged(Window window) throws ReflectiveOperationException {
+        synchronized (lock) {
+            java.util.Map<?, ?> map = (java.util.Map<?, ?>) Reflection.field(service, "mWindowMap");
+            Object state = map.get(window.token);
+            if (state == null || ownerUid(state) != window.uid) return false;
+            Object activity = activityRecord(state);
+            return !inactiveActivity(activity) && departureTime(activity) == window.departureTime;
         }
     }
 
@@ -306,7 +380,9 @@ public final class SystemWindowAccess {
             Object focus = paymentStateLocked();
             IBinder focused = focus == null ? null : ((IInterface) Reflection.field(focus, "mClient")).asBinder();
             WindowManager.LayoutParams focusAttrs = focus == null ? null : (WindowManager.LayoutParams) Reflection.field(focus, "mAttrs");
-            Object focusState = Arrays.asList(id, focused);
+            Object activity = focus == null ? null : activityRecord(focus);
+            Object focusState = Arrays.asList(id, focused, departureTime(activity), inactiveActivity(activity),
+                    focus == null ? null : windowFrame(focus));
             if (focusAttrs == null || !enabled(ownerUid(focus), focusAttrs.packageName))
                 return new WindowEvents.Topology(focusState, Collections.emptyMap());
             java.util.Map<?, ?> all = (java.util.Map<?, ?>) Reflection.field(service, "mWindowMap");
@@ -323,7 +399,10 @@ public final class SystemWindowAccess {
                         attrs.type, attrs.alpha, attrs.dimAmount);
                 visible.put(token, Arrays.asList(attributes, layer));
             }
-            return new WindowEvents.Topology(focusState, visible);
+            Object inputFocus = focusedStateLocked();
+            boolean biometricFocus = inputFocus != null && inputFocus != focus
+                    && isBiometricPrompt((WindowManager.LayoutParams) Reflection.field(inputFocus, "mAttrs"));
+            return new WindowEvents.Topology(focusState, Arrays.asList(visible, biometricFocus));
         }
     }
 

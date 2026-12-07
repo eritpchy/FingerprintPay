@@ -12,7 +12,12 @@ import org.json.JSONObject;
 
 public final class EnrollmentSession implements AutoCloseable {
     public interface Authentication {
-        interface Callback { void success(Cipher cipher); void failed(); void canceled(); }
+        interface Callback {
+            void success(Cipher cipher);
+            void failed();
+            void canceled();
+            default void inputNotReady() { failed(); }
+        }
         void start(String application, Cipher cipher, CredentialStore.Protection protection, Callback callback) throws Exception;
         void cancel();
     }

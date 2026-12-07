@@ -8,9 +8,9 @@
       "bytes": 4989
     },
     "app.js": {
-      "sourceSha256": "f16cc506e2a575f1aea8236053b487976daafa957fe71bfe536985fc37604979",
-      "sha256": "8d4f907a2621dfa2bce35041d0298248370f48782fdc4c72629bee197ca4a990",
-      "bytes": 37936
+      "sourceSha256": "74d2a111f9e180c6e8ec5d9322b694fe5349203b22456a93970d3117b34b9d63",
+      "sha256": "e3e6a7afaf901facb66787db5d2569c5cc7bd55e5cf1660a71a81daed304983e",
+      "bytes": 39116
     },
     "compat.js": {
       "sourceSha256": "a2897f71d9c1ed191c46fdba26a638bbb7f42dcd06d0dee52e215ec9cd108589",
@@ -78,9 +78,9 @@
       "bytes": 1342
     },
     "index.html": {
-      "sourceSha256": "39786a20e75796d7a45c8a2609e4c610c73e2c6c9742e4bea1febac8b391e709",
-      "sha256": "1fccbbbf95b988f79cf7faa5060f323927521f6f40d0c8a40d6f12d93eadc7d7",
-      "bytes": 15859
+      "sourceSha256": "448c7d10aaa1af6eb474ad0e600ea12dfb7062bc38facbf0085a3df3e32c4ddb",
+      "sha256": "0a3387fcbaf92914e9a42306bfc2d3c1fa6b133b5195669a06b775923e99daf1",
+      "bytes": 15878
     },
     "module-update.js": {
       "sourceSha256": "134cb02b86dedc29b100a8e19a8089420ce07bdec65a51153db856a151b8172c",

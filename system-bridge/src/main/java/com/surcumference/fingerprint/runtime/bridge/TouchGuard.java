@@ -16,6 +16,7 @@ public final class TouchGuard implements InputFilterChain.Policy {
     public interface Listener { void invalidated(Session session); }
     private static final int INJECTED = 0x01000000;
     private final Revision revision;
+    private final Revision sensorRevision;
     private final Listener listener;
     private final Method displayId;
     private final int[] devices = new int[8];
@@ -70,8 +71,12 @@ public final class TouchGuard implements InputFilterChain.Policy {
     }
 
     public TouchGuard(Revision revision, Listener listener) throws ReflectiveOperationException {
-        if (revision == null || listener == null) throw new IllegalArgumentException("Guard dependencies required");
-        this.revision = revision; this.listener = listener;
+        this(revision, revision, listener);
+    }
+
+    TouchGuard(Revision revision, Revision sensorRevision, Listener listener) throws ReflectiveOperationException {
+        if (revision == null || sensorRevision == null || listener == null) throw new IllegalArgumentException("Guard dependencies required");
+        this.revision = revision; this.sensorRevision = sensorRevision; this.listener = listener;
         displayId = Build.VERSION.SDK_INT >= 29 ? InputEvent.class.getMethod("getDisplayId") : null;
     }
 
@@ -109,7 +114,9 @@ public final class TouchGuard implements InputFilterChain.Policy {
         expected.suspended = true; expected.protectWhileSuspended = protectKeyboard;
     }
     public synchronized void promptVisible(Session expected, boolean visible) {
-        if (session == expected && expected != null && expected.suspended) expected.promptVisible = visible;
+        if (session != expected || expected == null || !expected.suspended || expected.promptVisible == visible) return;
+        expected.promptVisible = visible;
+        android.util.Log.d("FingerprintPay", "FP320-GUARD-SYSTEM_PROMPT visible=" + visible);
     }
     public synchronized void promptBounds(Session expected, Rect bounds) {
         if (session != expected || expected == null || !expected.suspended || !expected.protectWhileSuspended) return;
@@ -129,7 +136,16 @@ public final class TouchGuard implements InputFilterChain.Policy {
     }
 
     public synchronized long beginInput(Session expected) {
+        return beginInput(expected, null, null);
+    }
+
+    public synchronized long beginInput(Session expected, Rect keyboard, Rect confirmation) {
         if (!valid(expected) || expected.suspended) throw new IllegalStateException("Input protection unavailable");
+        if (keyboard != null && (keyboard.isEmpty() || !expected.bounds.contains(keyboard)))
+            throw new IllegalArgumentException("Input keyboard outside the payment window");
+        if (confirmation != null) checkConfirmation(expected, confirmation, keyboard == null ? expected.keyboard : keyboard);
+        if (keyboard != null) expected.keyboard.set(keyboard);
+        if (confirmation != null) expected.confirmation = new Rect(confirmation);
         long now = SystemClock.elapsedRealtime();
         expected.deadline = Math.min(expected.deadline, now + 15000);
         return expected.deadline - now;
@@ -143,10 +159,15 @@ public final class TouchGuard implements InputFilterChain.Policy {
     }
 
     public synchronized void allowConfirmation(Session expected, Rect button) {
-        if (!valid(expected) || expected.suspended || expected.confirmation != null || tap != null || character != null
-                || button == null || button.isEmpty() || !expected.bounds.contains(button) || Rect.intersects(button, expected.keyboard))
-            throw new IllegalStateException("Confirmation unavailable");
+        if (!valid(expected) || expected.suspended) throw new IllegalStateException("Confirmation unavailable");
+        checkConfirmation(expected, button, expected.keyboard);
         expected.confirmation = new Rect(button);
+    }
+
+    private void checkConfirmation(Session expected, Rect button, Rect keyboard) {
+        if (expected.confirmation != null || tap != null || character != null || button == null || button.isEmpty()
+                || !expected.bounds.contains(button) || Rect.intersects(button, keyboard))
+            throw new IllegalStateException("Confirmation unavailable");
     }
 
     public synchronized Tap permitConfirmation(Session expected) {
@@ -224,10 +245,13 @@ public final class TouchGuard implements InputFilterChain.Policy {
             if (session.promptBounds != null && event instanceof MotionEvent
                     && session.promptBounds.contains((int) ((MotionEvent) event).getRawX(), (int) ((MotionEvent) event).getRawY())) return false;
             if (session.protectWhileSuspended && !session.protect) return false;
-            if (session.sensorRegion != null && session.sensorRevision == revision.current() && event instanceof MotionEvent
+            if (session.sensorRegion != null && session.sensorRevision == sensorRevision.current() && event instanceof MotionEvent
                     && session.sensorRegion.contains((int) ((MotionEvent) event).getRawX(), (int) ((MotionEvent) event).getRawY())) return false;
             if (!session.protectWhileSuspended) {
-                if (event instanceof MotionEvent && ((MotionEvent) event).getActionMasked() == MotionEvent.ACTION_DOWN) cancel();
+                if (event instanceof MotionEvent && ((MotionEvent) event).getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    android.util.Log.i("FingerprintPay", "FP320-GUARD-CANCEL source=touch-without-focused-system-prompt");
+                    cancel();
+                }
                 return false;
             }
         }

@@ -58,7 +58,8 @@ for base in /data/adb/modules /data/adb/modules_update; do
     if [ -d "$old" ] && [ ! -L "$old" ]; then touch "$old/disable"; fi
   done
 done
-if pm uninstall com.surcumference.fingerprintpay >/dev/null 2>&1; then
-  ui_print '- 已卸载指纹支付 APK'
+sh "$MODPATH/runtime-status.sh" publish-installation || :
+if [ "$(sh "$MODPATH/runtime-status.sh" xposed-installation)" = installed ]; then
+  ui_print '- 检测到 Xposed 版指纹支付。保留 Zygisk 版时，请先在系统应用设置中卸载 Xposed 版 APK。'
 fi
 ui_print '- 安装完成，重启后启用。请在模块 WebUI 录入密码。'

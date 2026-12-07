@@ -12,7 +12,6 @@ import com.surcumference.fingerprint.runtime.bridge.RuntimeProtocol;
 import com.surcumference.fingerprint.runtime.storage.CredentialStore;
 import com.surcumference.fingerprint.runtime.storage.EnrollmentSession;
 import com.surcumference.fingerprint.runtime.storage.WorkerIdentity;
-import java.util.concurrent.atomic.AtomicBoolean;
 import javax.crypto.Cipher;
 import org.json.JSONObject;
 
@@ -94,6 +93,11 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
                         enrollmentAvailable = available && next != RuntimeProtocol.CONFLICT && next != RuntimeProtocol.FAILED;
                         if (!enrollmentAvailable) { cancel(); invalidated.run(); }
                     });
+                } else if (code == RuntimeProtocol.AUTH_RESULT) {
+                    IBinder request = data.readStrongBinder();
+                    int result = data.readInt(), error = data.readInt();
+                    if (request == null || result < 0 || result > 1 || data.dataAvail() != 0) return false;
+                    post(source, caller, () -> finishAuthentication(request, result == 1, error));
                 } else if (code == RuntimeProtocol.CANCELED) {
                     IBinder ended = data.readStrongBinder();
                     if (data.dataAvail() != 0) return false;
@@ -209,8 +213,7 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
     }
 
     @Override public void cancel() {
-        Attempt previous = attempt; attempt = null;
-        if (previous != null) previous.finished.set(true);
+        attempt = null;
         if (remote != null) try { call(RuntimeProtocol.CANCEL_AUTH, data -> { }); } catch (Exception ignored) { }
     }
 
@@ -220,17 +223,38 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
     }
 
     android.os.Bundle weChatAutofill(Target target) throws Exception {
+        return captureStructure(RuntimeProtocol.WECHAT_AUTOFILL, target);
+    }
+
+    android.os.Bundle weChatAutofill(Target target, String[] anchors) throws Exception {
+        return captureStructure(RuntimeProtocol.WECHAT_AUTOFILL, target, anchors);
+    }
+
+    android.os.Bundle accessibility(Target target) throws Exception {
+        return captureStructure(RuntimeProtocol.ACCESSIBILITY_CAPTURE, target);
+    }
+
+    android.os.Bundle cachedControls(Target target, String[] anchors) throws Exception {
+        return captureStructure(RuntimeProtocol.CACHED_CAPTURE, target, anchors);
+    }
+
+    private android.os.Bundle captureStructure(int operation, Target target) throws Exception {
+        return captureStructure(operation, target, null);
+    }
+
+    private android.os.Bundle captureStructure(int operation, Target target, String[] anchors) throws Exception {
         android.os.Bundle[] result = new android.os.Bundle[1];
-        call(RuntimeProtocol.WECHAT_AUTOFILL, data -> {
+        call(operation, data -> {
             data.writeStrongBinder(target.token);
             data.writeLong(target.identity.generation);
+            if (anchors != null) data.writeStringArray(anchors);
         }, reply -> result[0] = reply.readBundle());
         return result[0];
     }
 
     int capture(Target expected, int format, ParcelFileDescriptor output, boolean parallel) throws Exception {
         int[] size = new int[1];
-        call(parallel ? RuntimeProtocol.WECHAT_NATIVE_CAPTURE : RuntimeProtocol.CAPTURE, data -> {
+        call(parallel ? RuntimeProtocol.PARALLEL_NATIVE_CAPTURE : RuntimeProtocol.CAPTURE, data -> {
             data.writeStrongBinder(expected.token); data.writeLong(expected.identity.generation); data.writeInt(format);
             output.writeToParcel(data, 0);
         }, reply -> {
@@ -259,10 +283,14 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
         beginInput(count, version, editable, null);
     }
     public void beginInput(int count, long version, boolean editable, Rect confirmation) throws Exception {
+        beginInput(count, version, editable, confirmation, null);
+    }
+    public void beginInput(int count, long version, boolean editable, Rect confirmation, Rect keyboard) throws Exception {
         call(RuntimeProtocol.BEGIN_INPUT, data -> {
             data.writeStrongBinder(lease); data.writeInt(count); data.writeLong(version); data.writeInt(editable ? 1 : 0);
             data.writeInt(confirmation == null ? 0 : 1);
             if (confirmation != null) confirmation.writeToParcel(data, 0);
+            if (keyboard != null) keyboard.writeToParcel(data, 0);
         });
         sequence = 0;
     }
@@ -295,27 +323,21 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
         if (remote != null) try { call(RuntimeProtocol.RELEASE, data -> { }); } catch (Exception ignored) { }
     }
 
-    private final class Attempt extends Binder {
-        final Cipher cipher; final Callback callback; final AtomicBoolean finished = new AtomicBoolean();
+    private static final class Attempt extends Binder {
+        final Cipher cipher; final Callback callback;
         Attempt(Cipher cipher, Callback callback) { this.cipher = cipher; this.callback = callback; }
-        @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
-            if (code != RuntimeProtocol.AUTH_RESULT || Binder.getCallingUid() != 1000
-                    || Binder.getCallingPid() != systemPid || data.dataSize() > 256) return false;
-            try {
-                data.enforceInterface(RuntimeProtocol.WORKER);
-                boolean success = data.readInt() == 1; int error = data.readInt();
-                if (data.dataAvail() != 0 || !finished.compareAndSet(false, true)) return false;
-                handler.post(() -> {
-                    if (attempt != this) return;
-                    attempt = null;
-                    android.util.Log.i("FingerprintPay", "FP320-AUTH-RESULT success=" + success
-                            + " available=" + enrollmentAvailable + " platformCode=" + error);
-                    if (success && enrollmentAvailable) callback.success(cipher);
-                    else if (error == 5 || error == 10 || error == 13) callback.canceled(); else callback.failed();
-                });
-                return true;
-            } catch (RuntimeException malformed) { return false; }
-        }
+    }
+
+    private void finishAuthentication(IBinder request, boolean success, int error) {
+        Attempt current = attempt;
+        if (current == null || !current.equals(request)) return;
+        attempt = null;
+        android.util.Log.i("FingerprintPay", "FP320-AUTH-RESULT success=" + success
+                + " available=" + enrollmentAvailable + " platformCode=" + error);
+        if (success && enrollmentAvailable) current.callback.success(current.cipher);
+        else if (error == RuntimeProtocol.AUTH_INPUT_NOT_READY) current.callback.inputNotReady();
+        else if (error == 5 || error == 10 || error == 13) current.callback.canceled();
+        else current.callback.failed();
     }
 
     private void call(int operation, Writer writer) throws Exception { call(operation, writer, reply -> { }); }
@@ -343,10 +365,9 @@ public final class WorkerBridge extends Binder implements EnrollmentSession.Auth
         IBinder previous = remote; remote = null; systemPid = -1; enrollmentAvailable = false; setState(RuntimeProtocol.FAILED, "FP-BRIDGE-LOST");
         lease = null; target = null; lastWindow = null;
         Attempt current = attempt; attempt = null;
-        boolean notify = current != null && current.finished.compareAndSet(false, true);
         if (previous != null) try { previous.unlinkToDeath(death, 0); } catch (RuntimeException ignored) { }
         if (windows != null) windows.changed(null);
-        if (notify) current.callback.canceled();
+        if (current != null) current.callback.canceled();
         invalidated.run();
         connectionChanged.run();
     }

@@ -91,9 +91,15 @@ public final class PaymentSessionEngine {
     }
 
     public synchronized boolean authenticated(Authentication request, PaymentSnapshot current, long now) {
+        return authenticated(request, null, current, now);
+    }
+
+    public synchronized boolean authenticated(Authentication request, PaymentSnapshot previous,
+                                              PaymentSnapshot current, long now) {
         if (!clock(now) || request == null || request != authentication || state != State.AUTHENTICATING)
             return false;
-        if (now >= deadline || !fresh(current, now) || !stable.stableWith(current)
+        if (now >= deadline || !(stable.stableWith(current) || confirmedLayout(previous, current, now))
+                || !fresh(current, now)
                 || current.input == PaymentSnapshot.InputState.NONEMPTY) {
             invalidate(Reason.INVALID_SNAPSHOT); return false;
         }
@@ -102,6 +108,12 @@ public final class PaymentSessionEngine {
         deadline = now + INPUT_TIMEOUT_MS;
         state = State.AUTHORIZED;
         return true;
+    }
+
+    private boolean confirmedLayout(PaymentSnapshot previous, PaymentSnapshot current, long now) {
+        return previous != null && current != null && previous.capturedAt < current.capturedAt
+                && stable.canRefreshAfterAuthentication(previous) && previous.stillCoversControlCenters(current)
+                && fresh(previous, now);
     }
 
     public synchronized boolean beginInput(char[] password, PaymentSnapshot current, long now) {

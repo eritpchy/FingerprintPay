@@ -8,6 +8,7 @@ import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -17,7 +18,7 @@ import android.widget.TextView;
 
 @android.annotation.TargetApi(30)
 final class FingerprintDialog implements AutoCloseable {
-    private static final long FADE_IN_MS = 100;
+    private static final long FADE_IN_MS = 180;
     private static final long FADE_OUT_MS = 80;
 
     interface Bounds { void changed(android.graphics.Rect bounds); }
@@ -175,8 +176,18 @@ final class FingerprintDialog implements AutoCloseable {
             bounds.changed(new android.graphics.Rect(location[0], location[1], location[0] + card.getWidth(), location[1] + card.getHeight()));
         });
         card.setAlpha(0f);
+        card.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                card.getViewTreeObserver().removeOnPreDrawListener(this);
+                card.postOnAnimation(() -> {
+                    if (!closing && card.isAttachedToWindow()) {
+                        card.animate().alpha(1f).setDuration(FADE_IN_MS).start();
+                    }
+                });
+                return true;
+            }
+        });
         manager.addView(card, window);
-        card.animate().alpha(1f).setDuration(FADE_IN_MS).start();
     }
 
     private int dp(float value) { return Math.round(value * card.getResources().getDisplayMetrics().density); }

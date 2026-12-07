@@ -19,7 +19,7 @@ final class JdWindow {
     static boolean paymentContext(Object record, Object window, Object task, int uid) {
         if (task == null) return false;
         try {
-            if (record == null && android.os.Build.VERSION.SDK_INT < 30) return legacyPaymentContext(window, task, uid);
+            if (android.os.Build.VERSION.SDK_INT < 30) return legacyPaymentContext(window, task, uid);
             if (record == null) return false;
             Object previous = Reflection.call(task, "getActivityBelow", new Class<?>[]{record.getClass()}, record);
             return activityIs(previous, COUNTER, uid);
