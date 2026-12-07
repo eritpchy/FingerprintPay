@@ -50,33 +50,42 @@ final class AccessibilityPaymentCapture {
 
     private AccessibilityPaymentCapture() { }
 
-    static Bundle capture(SystemWindowAccess windows, SystemWindowAccess.Window target) throws InterruptedException {
+    static Bundle capture(SystemWindowAccess windows, SystemWindowAccess.Window target,
+                          android.os.CancellationSignal signal) throws InterruptedException {
         if (!CapturePolicy.accessibilityEnabled(target.packageName, target.displayId)) return null;
-        return capture(windows, target, null);
+        return capture(windows, target, null, signal);
     }
 
-    static Bundle captureAnchors(SystemWindowAccess windows, SystemWindowAccess.Window target, String[] anchors)
+    static Bundle captureAnchors(SystemWindowAccess windows, SystemWindowAccess.Window target, String[] anchors,
+                                 android.os.CancellationSignal signal)
             throws InterruptedException {
         if (!CapturePolicy.cachedEnabled(target.packageName, target.displayId)) return null;
-        return capture(windows, target, anchors);
+        return capture(windows, target, anchors, signal);
     }
 
-    private static Bundle capture(SystemWindowAccess windows, SystemWindowAccess.Window target, String[] anchors)
+    private static Bundle capture(SystemWindowAccess windows, SystemWindowAccess.Window target, String[] anchors,
+                                  android.os.CancellationSignal signal)
             throws InterruptedException {
+        if (signal != null) signal.throwIfCanceled();
         long started = SystemClock.elapsedRealtime();
         java.util.concurrent.Future<Bundle> task;
         try {
             task = READER.submit(() -> sample(windows, target, started + CAPTURE_LIMIT_MS, anchors));
         } catch (RejectedExecutionException busy) {
             report(target, "schedule", "READER_BUSY", null, started);
-            return null;
+            return RuntimeProtocol.capturePending("READER_BUSY");
         }
         try {
+            if (signal != null) signal.setOnCancelListener(() -> task.cancel(true));
             return task.get(CAPTURE_LIMIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
-        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException unavailable) {
+        } catch (java.util.concurrent.TimeoutException timeout) {
+            report(target, "schedule", "ACCESSIBILITY_TIMEOUT", null, started);
+            return RuntimeProtocol.capturePending("ACCESSIBILITY_TIMEOUT");
+        } catch (java.util.concurrent.ExecutionException unavailable) {
             report(target, "schedule", unavailable.getClass().getSimpleName(), null, started);
             return null;
         } finally {
+            if (signal != null) signal.setOnCancelListener(null);
             task.cancel(true);
             if (task instanceof Runnable) READER.remove((Runnable) task);
         }
@@ -116,10 +125,7 @@ final class AccessibilityPaymentCapture {
             root = rootOf(reader.id, manager, target, deadline, retryableRoot ? ANCHOR_ROOT_WAIT_MS : ROOT_WAIT_MS, registered);
             if (root == null) {
                 reason = registered[0] ? "ROOT_UNAVAILABLE" : "WINDOW_NOT_REGISTERED";
-                if (!retryableRoot) return null;
-                Bundle pending = new Bundle();
-                pending.putBoolean("anchorRootPending", true);
-                return pending;
+                return RuntimeProtocol.capturePending(anchors == null ? reason : "ANCHOR_ROOT_PENDING");
             }
             stage = "tree";
             scan = new Scan(target, root, deadline);
@@ -127,7 +133,7 @@ final class AccessibilityPaymentCapture {
             else if (!scan.readAnchors(root, anchors)) {
                 stage = "anchors";
                 reason = "NO_VISIBLE_ANCHOR";
-                return null;
+                return RuntimeProtocol.capturePending(reason);
             }
             if (!activity.equals(windows.activityToken(target))) {
                 reason = "ACTIVITY_CHANGED";
@@ -136,9 +142,14 @@ final class AccessibilityPaymentCapture {
             Bundle result = scan.result();
             stage = result == null ? "controls" : "complete";
             reason = result == null ? scan.incompleteReason() : null;
+            if ("INPUT_NOT_FOUND".equals(reason) || "KEYPAD_INCOMPLETE".equals(reason))
+                return RuntimeProtocol.capturePending(reason);
             return result;
         } catch (Exception unavailable) {
             reason = unavailable.getClass().getSimpleName();
+            if (anchors != null && "connect".equals(stage)
+                    && unavailable instanceof java.lang.reflect.InvocationTargetException)
+                return RuntimeProtocol.capturePending("ANCHOR_CONNECT_PENDING");
             return null;
         } finally {
             if (root != null) root.recycle();
@@ -262,11 +273,54 @@ final class AccessibilityPaymentCapture {
                     Reflection.call(info, "setCapabilities", new Class<?>[]{int.class},
                             AccessibilityServiceInfo.CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT
                                     | AccessibilityServiceInfo.CAPABILITY_CAN_REQUEST_TOUCH_EXPLORATION);
+                    // Android 14+ returns ACCESSIBILITY_DATA_SENSITIVE nodes (payment keypad keys)
+                    // only to a tool-identity connection; locked in at registration, not via setServiceInfo.
+                    markAccessibilityTool(info);
                     register(client, info);
                     registered = client;
                     return null;
                 case "disconnect": close(); return null;
                 default: throw new UnsupportedOperationException(method.getName());
+            }
+        }
+
+        // Diagnostic: tool identity must reach the connection to unlock sensitive nodes. Log where it is
+        // lost - the reflective setter, the local object, or the parcel copy that crosses to the service.
+        private static void markAccessibilityTool(AccessibilityServiceInfo info) {
+            String setter;
+            try {
+                Reflection.call(info, "setAccessibilityTool", new Class<?>[]{boolean.class}, true);
+                setter = "ok";
+            } catch (Exception toolIdentityUnavailable) {
+                setter = "unavailable:" + toolIdentityUnavailable.getClass().getSimpleName();
+            }
+            Log.i("FingerprintPay", "FP-A11Y-TOOL setter=" + setter
+                    + " isAccessibilityTool=" + readToolFlag(info)
+                    + " afterParcel=" + readToolFlagAfterParcel(info));
+        }
+
+        private static String readToolFlag(AccessibilityServiceInfo info) {
+            try {
+                return String.valueOf(Reflection.call(info, "isAccessibilityTool"));
+            } catch (Exception unavailable) {
+                return "n/a";
+            }
+        }
+
+        private static String readToolFlagAfterParcel(AccessibilityServiceInfo info) {
+            Parcel out = Parcel.obtain();
+            Parcel in = Parcel.obtain();
+            try {
+                info.writeToParcel(out, 0);
+                byte[] bytes = out.marshall();
+                in.unmarshall(bytes, 0, bytes.length);
+                in.setDataPosition(0);
+                return readToolFlag(AccessibilityServiceInfo.CREATOR.createFromParcel(in));
+            } catch (Exception unavailable) {
+                return "n/a";
+            } finally {
+                out.recycle();
+                in.recycle();
             }
         }
 
@@ -331,23 +385,23 @@ final class AccessibilityPaymentCapture {
         final boolean jdVerification;
         final boolean unionPay;
         final boolean qq;
+        final boolean weChatLite;
         final long deadline;
         Rect keyboard, confirm, keyArea = new Rect();
         final Rect editableKeys = new Rect();
         String inputId, keyboardId, confirmId, inputParent, confirmParent;
-        String inputResource, keyboardResource, confirmationResource, jdTitleResource, unionPayDeleteResource;
+        String inputResource, keyboardResource, confirmationResource, jdTitleResource, backspaceResource;
         final Set<String> editableResources = new LinkedHashSet<>();
         final ArrayList<Rect> jdKeys = new ArrayList<>();
         final ArrayList<String> jdKeyIds = new ArrayList<>(), jdLabels = new ArrayList<>();
-        Rect jdInput, unionPayInput, unionPayDelete;
+        Rect backspace;
         String inputKind;
-        boolean opaqueUnionPay;
         boolean jdTitle;
         int jdDelete = -1;
         Set<String> visitedAnchors;
         Set<String> qqDigitAnchors;
         int length = -1, digits, visited, editableControls;
-        boolean ambiguous, password, longForm;
+        boolean ambiguous, ambiguousInput, ambiguousBackspace, password, longForm;
 
         Scan(SystemWindowAccess.Window target, AccessibilityNodeInfo root, long deadline) {
             this.target = target;
@@ -356,6 +410,8 @@ final class AccessibilityPaymentCapture {
             flybird = "com.eg.android.AlipayGphone".equals(target.packageName) || "com.taobao.taobao".equals(target.packageName);
             unionPay = "com.unionpay".equals(target.packageName);
             qq = "com.tencent.mobileqq".equals(target.packageName);
+            weChatLite = WeChatParallelCapture.PACKAGE.equals(target.packageName)
+                    && WeChatParallelCapture.litePayment(target.activity);
             jdVerification = "com.jingdong.app.mall".equals(target.packageName)
                     && ("com.jdpay.verification.ContainerActivity".equals(target.activity)
                     || "com.jingdong.app.mall/com.jdpay.verification.ContainerActivity".equals(target.activity));
@@ -367,7 +423,7 @@ final class AccessibilityPaymentCapture {
             read(node, parent, parentResource, depth, false);
         }
 
-        private void read(AccessibilityNodeInfo node, String parent, String parentResource, int depth, boolean jdKeyboard)
+        private void read(AccessibilityNodeInfo node, String parent, String parentResource, int depth, boolean inKeyboard)
                 throws ReflectiveOperationException {
             if (depth > 64 || ++visited > (visitedAnchors == null ? 8192 : ANCHOR_NODE_LIMIT)
                     || Thread.currentThread().isInterrupted()
@@ -378,15 +434,16 @@ final class AccessibilityPaymentCapture {
             node.getBoundsInScreen(area);
             String resource = ControlAnchors.qualified(node.getViewIdResourceName(), target.packageName);
             if (!area.isEmpty() && frame.contains(area) && node.isEnabled())
-                collect(node, resource, area, parent, parentResource, jdKeyboard);
+                collect(node, resource, area, parent, parentResource, inKeyboard);
             int children = node.getChildCount();
             String source = children == 0 ? null : sourceId(node);
-            jdKeyboard |= jdVerification && resource != null && resource.endsWith(":id/keyboard_buttons");
+            inKeyboard |= jdVerification && resource != null && resource.endsWith(":id/keyboard_buttons")
+                    || qq && TextUtils.equals("android.widget.ScrollView", node.getClassName());
             if (resource == null) resource = parentResource;
             for (int index = children - 1; index >= 0; index--) {
                 AccessibilityNodeInfo child = node.getChild(index);
                 if (child == null) { ambiguous = true; continue; }
-                try { read(child, source, resource, depth + 1, jdKeyboard); }
+                try { read(child, source, resource, depth + 1, inKeyboard); }
                 finally { child.recycle(); }
             }
         }
@@ -418,7 +475,7 @@ final class AccessibilityPaymentCapture {
                 if (SystemClock.elapsedRealtime() >= deadline || Thread.currentThread().isInterrupted()) return false;
                 if (!anchor.equals(paymentRoot)) readMatches(root, anchor);
             }
-            if (inputId == null && (keyboard != null || digits == 10 || editableControls == 7)) {
+            if (inputId == null && (keyboard != null || digits == 10 || editableControls == 3)) {
                 AccessibilityNodeInfo focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
                 if (focused != null) {
                     try { readAnchor(focused); }
@@ -468,12 +525,12 @@ final class AccessibilityPaymentCapture {
         }
 
         private void collect(AccessibilityNodeInfo node, String resource, Rect area, String parent, String parentResource,
-                             boolean jdKeyboard)
+                             boolean inKeyboard)
                 throws ReflectiveOperationException {
             String id = resource == null ? "" : resource.substring(resource.lastIndexOf('/') + 1);
             CharSequence description = node.getContentDescription();
             if (jdVerification) {
-                collectJd(node, area, resource, id, jdKeyboard);
+                collectJd(node, area, resource, id, inKeyboard);
                 return;
             }
             if (keyboardResource(id)) {
@@ -489,21 +546,11 @@ final class AccessibilityPaymentCapture {
             boolean qqField = qqDigitAnchors != null && qqDigitAnchors.contains(resource) && node.isEditable()
                     && TextUtils.equals("android.widget.EditText", node.getClassName());
             if (edit || counter || qqField || unionPayField) {
-                if (inputId != null) ambiguous = true;
+                if (inputId != null) ambiguousInput = true;
                 inputId = sourceId(node); inputParent = parent; password = edit;
                 inputResource = resource == null ? parentResource : resource;
-                longForm = flybird && edit && (node.getInputType() & 15) == 1;
-                if (qqField) {
-                    inputKind = inputKind(node);
-                    length = knownPasswordLength(node);
-                } else if (unionPayField) {
-                    unionPayInput = area;
-                    inputKind = inputKind(node);
-                    length = knownPasswordLength(node);
-                    opaqueUnionPay = visitedAnchors != null && length < 0 && !node.isEditable()
-                            && TextUtils.equals("android.view.View", node.getClassName())
-                            && node.getText() == null && description == null;
-                } else if (edit) {
+                longForm |= flybird && edit && (node.getInputType() & 15) == 1;
+                if (!counter) {
                     inputKind = inputKind(node);
                     length = knownPasswordLength(node);
                 } else length = inputCount.charAt(inputCount.length() - 2) - '0';
@@ -518,18 +565,25 @@ final class AccessibilityPaymentCapture {
                 editableKeys.union(area);
                 if (parentResource != null) editableResources.add(parentResource);
                 if (id.equals("key_enter")) editableControls |= 1;
-                if (id.equals("key_del1")) editableControls |= 2;
-                if (id.equals("key_123") || id.equals("key_ABC")) editableControls |= 4;
+                if (id.equals("key_123") || id.equals("key_ABC")) editableControls |= 2;
             }
-            if (unionPay && id.equals("delete_item") && node.isClickable()) {
-                if (unionPayDelete != null) ambiguous = true;
-                unionPayDelete = area;
-                unionPayDeleteResource = resource;
-                keyArea.union(area);
+            if (node.isClickable() && (ControlAnchors.backspace(id) || flybird && id.equals("key_del1")
+                    || qq && (TextUtils.equals("删除", description) || TextUtils.equals("退格", description)))) {
+                ambiguousBackspace |= backspace != null;
+                backspace = area;
+                backspaceResource = resource;
             }
-            if (!node.isClickable() || !digitResource(node, resource, id)) return;
+            if (!node.isClickable() || !digitResource(node, resource, id, inKeyboard)) return;
             char label = digit(node.getText()), desc = digit(description);
             if (label == 0) label = desc;
+            if (weChatLite) {
+                char resourceDigit = id.charAt(id.length() - 1);
+                if (label != 0 && label != resourceDigit || desc != 0 && desc != resourceDigit) {
+                    ambiguous = true;
+                    return;
+                }
+                label = resourceDigit;
+            }
             if (label == 0 || desc != 0 && label != desc) return;
             int digit = label - '0';
             if (keys[digit] != null) { ambiguous = true; return; }
@@ -540,11 +594,14 @@ final class AccessibilityPaymentCapture {
             keyArea.union(area); digits++;
         }
 
-        private boolean digitResource(AccessibilityNodeInfo node, String resource, String id) {
+        private boolean digitResource(AccessibilityNodeInfo node, String resource, String id, boolean inKeyboard) {
             switch (target.packageName) {
                 case "com.tencent.mm": return id.matches("tenpay_keyboard_[0-9]");
-                case "com.tencent.mobileqq": return qqDigitAnchors != null && qqDigitAnchors.contains(resource)
-                        && TextUtils.equals("android.widget.Button", node.getClassName());
+                case "com.tencent.mobileqq":
+                    if (!TextUtils.equals("android.widget.Button", node.getClassName())) return false;
+                    if (qqDigitAnchors != null) return qqDigitAnchors.contains(resource);
+                    return inKeyboard && digit(node.getText()) != 0
+                            && TextUtils.equals(node.getText(), node.getContentDescription());
                 case "com.eg.android.AlipayGphone":
                 case "com.taobao.taobao": return id.matches("au_num_[0-9]");
                 case "com.unionpay": return id.equals("digital_item");
@@ -561,8 +618,7 @@ final class AccessibilityPaymentCapture {
                     jdTitleResource = resource;
                     break;
                 case "jp_verifier_secure_pwd_input":
-                    if (jdInput != null) ambiguous = true;
-                    jdInput = area;
+                    ambiguousInput |= inputId != null;
                     inputId = sourceId(node);
                     inputResource = resource;
                     inputKind = inputKind(node);
@@ -581,6 +637,7 @@ final class AccessibilityPaymentCapture {
                         jdKeys.add(area);
                         jdKeyIds.add(sourceId(node));
                         jdLabels.add("");
+                        backspace = area;
                     }
                     break;
                 default:
@@ -595,34 +652,40 @@ final class AccessibilityPaymentCapture {
         }
 
         boolean ready() {
-            if (ambiguous || length < 0 && !opaqueUnionPay || inputId == null) return false;
-            if (jdVerification) return jdTitle && keyboard != null && jdInput.bottom <= keyboard.top
-                    && length <= 6 && jdKeys.size() == 11 && jdDelete >= 0;
-            if (longForm) return password && confirm != null && inputParent != null && inputParent.equals(confirmParent)
-                    && editableControls == 7 && !Rect.intersects(confirm, editableKeys);
-            if (unionPay && (unionPayDelete == null || unionPayInput == null || unionPayInput.bottom > keyArea.top)) return false;
-            return digits == 10 && length <= 6 && (keyboard == null || keyboard.contains(keyArea));
+            if (ambiguous) return false;
+            if (jdVerification) return jdTitle && keyboard != null && jdKeys.size() == (jdDelete < 0 ? 10 : 11);
+            if (longForm) return !ambiguousInput && password
+                    && confirm != null && inputParent != null && inputParent.equals(confirmParent)
+                    && editableControls == 3 && !Rect.intersects(confirm, editableKeys);
+            return digits == 10 && (keyboard == null || keyboard.contains(keyArea));
         }
 
         String incompleteReason() {
             if (ambiguous) return "AMBIGUOUS_CONTROLS";
-            if (inputId == null) return "INPUT_NOT_FOUND";
-            if (length < 0 && !opaqueUnionPay) return "INPUT_LENGTH_UNKNOWN";
+            if (longForm && inputId == null) return "INPUT_NOT_FOUND";
             if (longForm) return "CONFIRMATION_UNAVAILABLE";
+            if (!jdVerification && digits < 10) return "KEYPAD_INCOMPLETE";
             return "KEYPAD_INVALID";
         }
 
         Bundle result() {
             if (!ready()) return null;
             Bundle result = new Bundle();
-            result.putString("inputId", inputId);
-            result.putString("keyboardId", keyboardId == null ? inputId : keyboardId);
-            result.putInt("length", length);
-            result.putParcelable("keyboard", longForm ? editableKeys : keyboard == null ? keyArea : keyboard);
+            result.putString("inputId", ambiguousInput ? null : inputId);
+            result.putString("keyboardId", keyboardId != null ? keyboardId : longForm ? inputId : keyIds[0]);
+            result.putInt("length", ambiguousInput ? -1 : length);
+            Rect keypad = longForm ? editableKeys : keyboard == null ? new Rect(keyArea) : keyboard;
+            if (!longForm && !jdVerification && keyboard == null && !ambiguousBackspace && backspace != null)
+                keypad.union(backspace);
+            result.putParcelable("keyboard", keypad);
             result.putBoolean("editable", longForm);
             Set<String> anchors = new LinkedHashSet<>();
             if (keyboardResource != null) anchors.add(keyboardResource);
-            if (inputResource != null) anchors.add(inputResource);
+            if (!ambiguousInput && inputResource != null) anchors.add(inputResource);
+            if (!ambiguousBackspace && backspace != null) {
+                result.putParcelable("keypadDelete", backspace);
+                if (backspaceResource != null) anchors.add(backspaceResource);
+            }
             if (jdVerification) {
                 result.putParcelableArrayList("geometryKeys", jdKeys);
                 result.putStringArrayList("geometryKeyIds", jdKeyIds);
@@ -637,11 +700,6 @@ final class AccessibilityPaymentCapture {
                 result.putStringArray("keyIds", keyIds);
                 for (int i = 0; i < keys.length; i++) result.putParcelable(Integer.toString(i), keys[i]);
                 if (keyboardResource == null) java.util.Collections.addAll(anchors, keyResources);
-                if (unionPay) {
-                    anchors.add(unionPayDeleteResource);
-                    result.putParcelable("keypadDelete", unionPayDelete);
-                    result.putBoolean("verifiedOpaquePin", opaqueUnionPay);
-                }
             }
             result.putStringArray("controlAnchors", anchors.toArray(new String[0]));
             return result;

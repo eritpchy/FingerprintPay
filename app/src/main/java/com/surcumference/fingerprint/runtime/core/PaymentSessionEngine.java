@@ -28,8 +28,9 @@ public final class PaymentSessionEngine {
     public static final class InputPermit {
         public final WindowIdentity window;
         public final PaymentSnapshot.Key key;
-        private InputPermit(WindowIdentity window, PaymentSnapshot.Key key) {
-            this.window = window; this.key = key;
+        public final boolean backspace;
+        private InputPermit(WindowIdentity window, PaymentSnapshot.Key key, boolean backspace) {
+            this.window = window; this.key = key; this.backspace = backspace;
         }
     }
 
@@ -38,15 +39,20 @@ public final class PaymentSessionEngine {
         public final PaymentSnapshot.KeyCadence cadence;
         public final int size;
         public final PaymentSnapshot.Key confirmation;
+        private final int backspaces;
         private final PaymentSnapshot.Key[] keys;
         private final long capturedAt;
         private InputPlan(PaymentSnapshot snapshot, char[] value) {
             window = snapshot.window; cadence = snapshot.cadence; size = value.length; capturedAt = snapshot.capturedAt;
             confirmation = snapshot.confirmation;
-            keys = new PaymentSnapshot.Key[size];
-            for (int i = 0; i < size; i++) keys[i] = snapshot.keys.get(value[i]);
+            backspaces = snapshot.backspacePresses(size);
+            keys = new PaymentSnapshot.Key[backspaces + size];
+            Arrays.fill(keys, 0, backspaces, snapshot.backspace);
+            for (int i = 0; i < size; i++) keys[backspaces + i] = snapshot.keys.get(value[i]);
         }
         public PaymentSnapshot.Key key(int index) { return keys[index]; }
+        public int actions() { return keys.length; }
+        public int backspaces() { return backspaces; }
         private void clear() { Arrays.fill(keys, null); }
     }
 
@@ -75,7 +81,7 @@ public final class PaymentSessionEngine {
             if (now >= deadline) invalidate(Reason.TIMEOUT);
             return null;
         }
-        if (snapshot.credentialVersion > 0 && (snapshot.input == PaymentSnapshot.InputState.NONEMPTY || snapshot.keys.isEmpty())) {
+        if (snapshot.credentialVersion > 0 && snapshot.keys.isEmpty()) {
             if (stable == null) stable = snapshot;
             invalidate(Reason.INVALID_SNAPSHOT); return null;
         }
@@ -99,8 +105,7 @@ public final class PaymentSessionEngine {
         if (!clock(now) || request == null || request != authentication || state != State.AUTHENTICATING)
             return false;
         if (now >= deadline || !(stable.stableWith(current) || confirmedLayout(previous, current, now))
-                || !fresh(current, now)
-                || current.input == PaymentSnapshot.InputState.NONEMPTY) {
+                || !fresh(current, now)) {
             invalidate(Reason.INVALID_SNAPSHOT); return false;
         }
         authentication = null;
@@ -119,8 +124,6 @@ public final class PaymentSessionEngine {
     public synchronized boolean beginInput(char[] password, PaymentSnapshot current, long now) {
         if (!clock(now) || state != State.AUTHORIZED) return false;
         if (now >= deadline || !fresh(current, now) || !stable.samePage(current)
-                || current.input == PaymentSnapshot.InputState.NONEMPTY
-                || current.cadence == PaymentSnapshot.KeyCadence.EDITABLE && (current.input != PaymentSnapshot.InputState.EMPTY || current.inputLength != 0)
                 || password == null
                 || password.length == 0 || password.length > 256) {
             invalidate(Reason.INVALID_SNAPSHOT); return false;
@@ -129,7 +132,7 @@ public final class PaymentSessionEngine {
             invalidate(Reason.INVALID_SNAPSHOT); return false;
         }
         stable = current;
-        remaining = password.length; lengthKnown = current.inputLength >= 0;
+        remaining = password.length; lengthKnown = current.inputLength == 0;
         this.password = password.clone();
         state = State.INPUTTING;
         return true;
@@ -138,6 +141,7 @@ public final class PaymentSessionEngine {
     public synchronized InputPlan prepareInput(char[] value, PaymentSnapshot current, long now) {
         if (!beginInput(value, current, now)) return null;
         inputPlan = new InputPlan(current, value);
+        remaining = inputPlan.actions();
         Arrays.fill(password, '\0'); password = null;
         return inputPlan;
     }
@@ -149,7 +153,8 @@ public final class PaymentSessionEngine {
             invalidate(Reason.TIMEOUT); return null;
         }
         if (lastKeyAt >= 0 && now - lastKeyAt < plan.cadence.minimumMillis) return null;
-        return pending = new InputPermit(plan.window, plan.key(plan.size - remaining));
+        int index = plan.actions() - remaining;
+        return pending = new InputPermit(plan.window, plan.key(index), index < plan.backspaces);
     }
 
     public synchronized boolean consume(InputPermit permit, InputPlan plan, long now) {
@@ -171,7 +176,7 @@ public final class PaymentSessionEngine {
             invalidate(Reason.INVALID_SNAPSHOT); return null;
         }
         stable = current;
-        pending = new InputPermit(current.window, current.keys.get(character));
+        pending = new InputPermit(current.window, current.keys.get(character), false);
         return pending;
     }
 
@@ -212,7 +217,7 @@ public final class PaymentSessionEngine {
                 || !plan.confirmation.equals(current.confirmation)) {
             invalidate(Reason.INVALID_SNAPSHOT); return null;
         }
-        return pending = new InputPermit(current.window, current.confirmation);
+        return pending = new InputPermit(current.window, current.confirmation, false);
     }
 
     public synchronized boolean consumeConfirmation(InputPermit permit, InputPlan plan, long now) {

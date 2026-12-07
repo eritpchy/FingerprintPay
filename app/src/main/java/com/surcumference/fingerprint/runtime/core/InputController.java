@@ -9,6 +9,7 @@ public final class InputController implements AutoCloseable {
         PaymentSnapshot snapshot() throws Exception;
         long now();
         boolean leaseValid();
+        default void begin(PaymentSessionEngine.InputPlan plan, PaymentSnapshot snapshot) throws Exception { }
         // The system bridge must revalidate the live lease and window before dispatching.
         boolean dispatch(PaymentSessionEngine.InputPermit permit) throws Exception;
         default PaymentSnapshot confirmationSnapshot() throws Exception { return null; }
@@ -46,6 +47,7 @@ public final class InputController implements AutoCloseable {
             if (!port.leaseValid()) { fail(PaymentSessionEngine.Reason.FILTER_CHANGED); return false; }
             plan = engine.prepareInput(value, current, port.now());
             if (plan == null) { close(); return false; }
+            port.begin(plan, current);
             due = port.now();
             return true;
         } catch (Exception error) { fail(PaymentSessionEngine.Reason.INPUT_FAILED); return false; }
@@ -81,7 +83,7 @@ public final class InputController implements AutoCloseable {
             // View can defer clearing pressed state after UP; reusing that key too soon can lose its next click.
             if (!key.editable()) keyReadyAt.put(key.view, port.now() + 65 + random.nextInt(6));
             index++;
-            if (index == plan.size) {
+            if (index == plan.actions()) {
                 if (engine.state() == PaymentSessionEngine.State.CONFIRMING) { due = port.now(); return true; }
                 close(); return false;
             }

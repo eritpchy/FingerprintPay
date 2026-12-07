@@ -12,6 +12,11 @@ public final class ControlAnchors {
 
     private ControlAnchors() { }
 
+    public static boolean backspace(String id) {
+        return "tenpay_keyboard_d".equals(id) || "au_key_delete".equals(id) || "key_del".equals(id)
+                || "delete_item".equals(id) || "delete_key".equals(id);
+    }
+
     public static String qualified(String resource, String pkg) {
         if (resource == null) return null;
         int namespaceEnd = resource.indexOf(":id/");

@@ -68,10 +68,12 @@ public final class WeChatAutofill {
                 return result;
             } catch (RejectedExecutionException busy) {
                 logUnavailable("busy", progress, started);
+                return RuntimeProtocol.capturePending("AUTOFILL_BUSY");
             } catch (CancellationException canceled) {
                 logUnavailable("canceled", progress, started);
             } catch (TimeoutException deadline) {
                 logUnavailable("deadline", progress, started);
+                return RuntimeProtocol.capturePending("AUTOFILL_TIMEOUT");
             } catch (ExecutionException failed) {
                 logUnavailable(failed.getCause().getClass().getSimpleName(), progress, started);
             } finally {
@@ -95,7 +97,7 @@ public final class WeChatAutofill {
             progress.step = "request";
             if (!request(token, data)) {
                 logUnavailable("rejected", progress, started);
-                return null;
+                return RuntimeProtocol.capturePending("AUTOFILL_REQUEST_REJECTED");
             }
             progress.step = "callback";
             Bundle extras = data.get();
@@ -158,12 +160,13 @@ public final class WeChatAutofill {
                 : new ComponentName(PACKAGE, target.activity);
         if (structure == null || activity == null || !activity.equals(structure.getActivityComponent())) return null;
         boolean compatibleActivity = PAYMENT_ACTIVITY.equals(activity.getClassName());
+        boolean litePayment = WeChatParallelCapture.litePayment(activity.getClassName());
         int windowsCount = structure.getWindowNodeCount();
         if (windowsCount > 16) return null;
         progress.step = "controls";
         Summary summary = null;
         Bundle result = null;
-        if (anchors != null) {
+        if (anchors != null && !litePayment) {
             try {
                 summary = AnchorSearch.find(structure, target, compatibleActivity, anchors);
                 if (summary != null) result = summary.result();
@@ -174,7 +177,7 @@ public final class WeChatAutofill {
         if (result != null) {
             result.putBoolean("validatedAnchors", true);
         } else {
-            summary = new Summary(target.frame(), compatibleActivity);
+            summary = new Summary(target.frame(), compatibleActivity, litePayment);
             for (int i = 0; i < windowsCount; i++) {
                 AssistStructure.WindowNode window = structure.getWindowNodeAt(i);
                 if (window.getDisplayId() == target.displayId)
@@ -182,6 +185,8 @@ public final class WeChatAutofill {
             }
             result = summary.result();
             if (result == null) result = summary.incomplete();
+            else if (litePayment && anchors != null && java.util.Arrays.asList(anchors)
+                    .containsAll(java.util.Arrays.asList(summary.liteResources))) result.putBoolean("validatedAnchors", true);
         }
         if (BuildConfig.WECHAT_AUTOFILL_TREE) result.putBundle("paymentGeometry", summary.geometry());
         if (BuildConfig.WECHAT_AUTOFILL_TREE && target.uid / 100000 == 0 && compatibleActivity
@@ -206,7 +211,14 @@ public final class WeChatAutofill {
         }
         progress.step = "activity-after";
         if (!token.equals(windows.activityToken(target))) return null;
-        if (result.getBoolean("incomplete")) progress.step = "controls";
+        if (result.getBoolean("incomplete")) {
+            progress.step = "controls";
+            Log.i("FingerprintPay", "FP320-AUTOFILL-CONTROLS passwordFound=" + result.getBoolean("inputIdentified")
+                    + " passwordCandidates=" + summary.candidates.size()
+                    + " keyboardFound=" + result.getBoolean("keyboardIdentified")
+                    + " mappedKeys=" + result.getInt("mappedKeys") + " missingKeys=" + (10 - result.getInt("mappedKeys"))
+                    + " ambiguous=" + result.getBoolean("ambiguous"));
+        }
         return result;
     }
 
@@ -446,21 +458,29 @@ public final class WeChatAutofill {
     private static final class Summary {
         private final Rect frame;
         private final boolean compatibleActivity;
+        private final String[] liteResources;
         private final Rect[] digits = new Rect[10];
         private final boolean[] resources = new boolean[10];
         private final ArrayList<PasswordCandidate> candidates = new ArrayList<>();
-        private Rect keyboard;
+        private Rect keyboard, backspace;
         private String keyboardId, inputId, keyboardResource;
+        private String liteKeyId;
         private PasswordCandidate selected;
         private int window, keyboardWindow;
+        private int liteKeyWindow, backspaceWindow;
         private boolean keyboardUntransformed, keysUntransformed = true;
         private String inputMatch = "none";
         private int inputLength = -1, visited;
-        private boolean ambiguous;
+        private boolean ambiguous, ambiguousBackspace;
 
         Summary(Rect frame, boolean compatibleActivity) {
+            this(frame, compatibleActivity, false);
+        }
+
+        Summary(Rect frame, boolean compatibleActivity, boolean litePayment) {
             this.frame = frame;
             this.compatibleActivity = compatibleActivity;
+            this.liteResources = litePayment ? new String[10] : null;
         }
 
         void visit(AssistStructure.ViewNode node, int left, int top, boolean insideKeyboard,
@@ -468,7 +488,7 @@ public final class WeChatAutofill {
             if (node == null || depth > 64 || ++visited > 8192) throw new IllegalArgumentException("Invalid Autofill tree");
             if (node.getVisibility() != View.VISIBLE) return;
             if (depth == 0) window++;
-            if (compatibleActivity && untransformed) untransformed = identityTransform(node);
+            if ((compatibleActivity || liteResources != null) && untransformed) untransformed = identityTransform(node);
             int x = Math.addExact(left, node.getLeft()), y = Math.addExact(top, node.getTop());
             String id = node.getIdEntry();
             String type = node.getClassName();
@@ -481,10 +501,28 @@ public final class WeChatAutofill {
                 keyboardWindow = window;
                 keyboardUntransformed = untransformed;
                 insideKeyboard = true;
-            } else if (insideKeyboard && id != null && id.startsWith(KEY_PREFIX) && id.length() == KEY_PREFIX.length() + 1) {
+            } else if ((insideKeyboard || liteResources != null) && id != null && id.startsWith(KEY_PREFIX)
+                    && id.length() == KEY_PREFIX.length() + 1 && node.isEnabled() && node.isClickable()) {
                 int resourceDigit = id.charAt(KEY_PREFIX.length()) - '0';
-                if (resourceDigit >= 0 && resourceDigit < 10 && node.isEnabled() && node.isClickable()) {
+                if (ControlAnchors.backspace(id) && untransformed) {
+                    ambiguousBackspace |= backspace != null;
+                    backspace = bounds(node, x, y);
+                    backspaceWindow = window;
+                }
+                if (resourceDigit >= 0 && resourceDigit < 10) {
                     int label = digitLabel(node, 0);
+                    if (liteResources != null) {
+                        String resource = anchorResource(node);
+                        if (!(PACKAGE + ":id/" + id).equals(resource) || label == -2 || label >= 0 && label != resourceDigit
+                                || liteKeyWindow != 0 && window != liteKeyWindow) {
+                            ambiguous = true;
+                            return;
+                        }
+                        label = resourceDigit;
+                        liteResources[resourceDigit] = resource;
+                        liteKeyWindow = window;
+                        if (liteKeyId == null) liteKeyId = identity(node);
+                    }
                     if (label < 0 || resources[resourceDigit] || digits[label] != null) ambiguous = true;
                     else {
                         resources[resourceDigit] = true;
@@ -539,18 +577,37 @@ public final class WeChatAutofill {
         }
 
         Bundle incomplete() {
+            boolean passwordFound = selectPasswordCandidate() != null;
+            int keys = mappedKeys();
             Bundle details = new Bundle();
             details.putBoolean("incomplete", true);
             details.putInt("visitedNodes", visited);
-            details.putInt("mappedKeys", mappedKeys());
+            details.putInt("mappedKeys", keys);
             details.putBoolean("keyboardIdentified", keyboardId != null);
-            details.putBoolean("inputIdentified", inputId != null);
+            details.putBoolean("inputIdentified", passwordFound);
             details.putBoolean("inputLengthKnown", inputLength >= 0 && inputLength <= 6);
             details.putBoolean("ambiguous", ambiguous);
+            if (!ambiguous && (keyboardId == null || keys < 10))
+                details.putString(RuntimeProtocol.CAPTURE_RETRY, "INCOMPLETE_CONTROLS");
             return details;
         }
 
         Bundle result() {
+            if (liteResources != null) {
+                if (backspace != null) {
+                    ambiguousBackspace |= backspaceWindow != liteKeyWindow || !frame.contains(backspace);
+                    for (Rect digit : digits) ambiguousBackspace |= digit != null && Rect.intersects(digit, backspace);
+                }
+                if (keyboard == null && liteKeyId != null && mappedKeys() == 10) {
+                    keyboard = new Rect();
+                    for (Rect digit : digits) keyboard.union(digit);
+                    if (!ambiguousBackspace && backspace != null) keyboard.union(backspace);
+                    keyboardId = liteKeyId;
+                    keyboardWindow = liteKeyWindow;
+                    keyboardUntransformed = true;
+                }
+                if (keyboardWindow != liteKeyWindow) return null;
+            }
             if (ambiguous || keyboard == null || keyboard.isEmpty() || !frame.contains(keyboard) || keyboardId == null)
                 return null;
             Bundle result = new Bundle();
@@ -562,16 +619,21 @@ public final class WeChatAutofill {
             }
             if (!keyboardUntransformed || !keysUntransformed) return null;
             selected = selectPasswordCandidate();
-            if (selected == null) return null;
-            inputId = identity(selected.node);
-            inputLength = textLength(selected.node);
-            if (inputId != null) inputMatch = selected.nativeForm ? "native-form" : "autofill-edit-text";
-            if (inputId == null || inputLength < 0 || inputLength > 6) return null;
+            if (selected != null) {
+                inputId = identity(selected.node);
+                inputLength = textLength(selected.node);
+                if (inputId != null) inputMatch = selected.nativeForm ? "native-form" : "autofill-edit-text";
+            }
             result.putString("keyboardId", keyboardId);
             result.putParcelable("keyboard", keyboard);
             result.putString("inputId", inputId);
             result.putInt("length", inputLength);
-            result.putStringArray("controlAnchors", new String[]{anchorResource(selected.node), keyboardResource});
+            if (!ambiguousBackspace && backspace != null && backspaceWindow == keyboardWindow && keyboard.contains(backspace))
+                result.putParcelable("keypadDelete", backspace);
+            result.putBoolean("inputIdentified", inputId != null);
+            result.putBoolean("inputLengthKnown", inputLength >= 0 && inputLength <= 6);
+            result.putStringArray("controlAnchors", liteResources == null
+                    ? new String[]{selected == null ? null : anchorResource(selected.node), keyboardResource} : liteResources);
             return result;
         }
 
@@ -592,7 +654,9 @@ public final class WeChatAutofill {
 
         private static int textLength(AssistStructure.ViewNode node) {
             AutofillValue value = node.getAutofillValue();
-            return value != null && value.isText() ? value.getTextValue().length() : -1;
+            if (value != null && value.isText()) return value.getTextValue().length();
+            CharSequence text = node.getText();
+            return text == null || text.length() == 0 ? -1 : text.length();
         }
 
         private static int digitLabel(AssistStructure.ViewNode node, int depth) {

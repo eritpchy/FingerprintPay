@@ -1,5 +1,6 @@
 package com.surcumference.fingerprint.runtime.bridge;
 
+import android.os.CancellationSignal;
 import android.os.IBinder;
 import android.os.IInterface;
 import android.os.Looper;
@@ -29,13 +30,15 @@ public final class ViewDebugChannel {
         final boolean text;
         final long hardDeadline;
         final int idleTimeout;
+        final CancellationSignal signal;
         long idleDeadline, lastProgress = started, commandMs = -1;
         long firstRead = -1, lastRead = -1, maxReadGapMs;
         int readBytes, sentBytes;
         String phase = "COMMAND", failureCode;
 
-        Transfer(Format format) {
+        Transfer(Format format, CancellationSignal signal) {
             text = format == Format.TEXT;
+            this.signal = signal;
             boolean legacy = text && android.os.Build.VERSION.SDK_INT < 30;
             idleTimeout = legacy ? LEGACY_TEXT_IDLE_TIMEOUT_MS : FAST_TIMEOUT_MS;
             idleDeadline = started + idleTimeout;
@@ -64,6 +67,11 @@ public final class ViewDebugChannel {
 
         void log(Format format, Exception error) {
             long now = SystemClock.elapsedRealtime(), elapsed = now - started;
+            if (signal != null && signal.isCanceled()) {
+                Log.d("FingerprintPay", "FP320-DUMP-CANCELED format=" + format + " phase=" + phase
+                        + " elapsedMs=" + elapsed + " readBytes=" + readBytes + " sentBytes=" + sentBytes);
+                return;
+            }
             if (error == null && (!text || elapsed < idleTimeout)) return;
             String code = error == null ? "SLOW" : failureCode == null ? phase : failureCode;
             String details = "FP320-CAP-" + code + " phase=" + phase + " format=" + format
@@ -85,11 +93,13 @@ public final class ViewDebugChannel {
         } catch (ReflectiveOperationException unavailable) { return Format.TEXT; }
     }
 
-    public int transfer(IInterface client, Format format, ParcelFileDescriptor destination) throws IOException {
+    public int transfer(IInterface client, Format format, ParcelFileDescriptor destination,
+                        CancellationSignal signal) throws IOException {
         if (Looper.getMainLooper() != null && Looper.myLooper() == Looper.getMainLooper())
             throw new IOException("Window capture requires a worker thread");
         if (client == null || format == null || destination == null || !client.asBinder().isBinderAlive())
             throw new IOException("Window unavailable");
+        if (signal != null) signal.throwIfCanceled();
         if (!active.tryAcquire()) throw new IOException("Window capture busy");
         ParcelFileDescriptor[] pipe = null;
         int originalFlags = -1;
@@ -101,7 +111,9 @@ public final class ViewDebugChannel {
             originalFlags = Os.fcntlInt(destination.getFileDescriptor(), OsConstants.F_GETFL, 0);
             Os.fcntlInt(destination.getFileDescriptor(), OsConstants.F_SETFL, originalFlags | OsConstants.O_NONBLOCK);
             pipe = ParcelFileDescriptor.createPipe();
-            transfer = new Transfer(format);
+            transfer = new Transfer(format, signal);
+            if (signal != null) signal.throwIfCanceled();
+            Log.d("FingerprintPay", "FP320-DUMP-DISPATCH format=" + format + " elapsedRealtimeMs=" + transfer.started);
             Reflection.call(client, "executeCommand", new Class<?>[]{String.class, String.class, ParcelFileDescriptor.class},
                     format == Format.ENCODED ? "DUMP_ENCODED" : "DUMP", "", pipe[1]);
             transfer.commandMs = SystemClock.elapsedRealtime() - transfer.started;
@@ -170,6 +182,7 @@ public final class ViewDebugChannel {
 
     private static void ready(StructPollfd descriptor, Transfer transfer) throws IOException, ErrnoException {
         while (true) {
+            if (transfer.signal != null) transfer.signal.throwIfCanceled();
             long deadline = Math.min(transfer.idleDeadline, transfer.hardDeadline);
             long now = SystemClock.elapsedRealtime(), remaining = deadline - now;
             if (remaining <= 0) {

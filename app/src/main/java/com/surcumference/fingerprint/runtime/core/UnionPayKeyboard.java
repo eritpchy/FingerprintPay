@@ -31,6 +31,7 @@ final class UnionPayKeyboard {
         if (!supports(version, activity) || selectingPaymentMethod(tree)) return null;
         int keyboard = -1;
         PaymentSnapshot.Key input = null;
+        boolean inputAmbiguous = false;
         for (int i = 0; i < tree.nodes.size(); i++) {
             ViewTree.Node node = tree.nodes.get(i);
             if (!tree.visible(i)) continue;
@@ -39,13 +40,13 @@ final class UnionPayKeyboard {
                 keyboard = i;
             }
             if ("com.unionpay.widget.UPPasswordView".equals(node.type) && node.resource.endsWith("/edit_pay_pwd")) {
-                if (input != null) return null;
+                inputAmbiguous |= input != null;
                 input = tree.bounds(i);
             }
         }
-        if (keyboard < 0 || input == null) return null;
+        if (keyboard < 0) return null;
         PaymentSnapshot.Key bounds = tree.bounds(keyboard);
-        if (bounds == null || input.bottom > bounds.top) return null;
+        if (bounds == null) return null;
 
         List<PaymentSnapshot.Key> keys = new ArrayList<>();
         PaymentSnapshot.Key delete = null;
@@ -64,7 +65,8 @@ final class UnionPayKeyboard {
             keys.add(key);
         }
         Map<Character, PaymentSnapshot.Key> digits = NumericKeypadLayout.map(keys, bounds, delete);
-        return digits == null ? null : new PaymentAdapter.Candidate(input.view, bounds.view, digits,
+        String container = !inputAmbiguous && input != null && input.bottom <= bounds.top ? input.view : tree.nodes.get(0).address;
+        return digits == null ? null : new PaymentAdapter.Candidate(container, bounds.view, digits,
                 Collections.emptySet(), true, null, bounds);
     }
 }

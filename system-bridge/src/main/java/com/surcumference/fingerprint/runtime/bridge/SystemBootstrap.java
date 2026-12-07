@@ -8,10 +8,12 @@ import android.graphics.Rect;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Binder;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Message;
+import android.os.OperationCanceledException;
 import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
@@ -512,6 +514,8 @@ public final class SystemBootstrap extends Binder {
         long deadline;
         int uid, expectedPid = -1;
         volatile int pid = -1, enabled, remaining, sequence, inputMode;
+        int editableBackspaces;
+        Rect backspaceBounds;
         volatile boolean bound, closed, prompt, retired, confirmationPending;
         volatile IBinder worker, leaseToken;
         volatile TouchGuard.Session lease, authorized;
@@ -524,6 +528,8 @@ public final class SystemBootstrap extends Binder {
         long deliveredGeneration;
         SystemWindowAccess.Window lastWindow;
         final AtomicReference<WeChatAutofill.Capture> autofillCapture = new AtomicReference<>();
+        private final Map<CancellationSignal, Long> activeCaptures = new HashMap<>();
+        private long canceledThrough;
         Peer(int user, int backend) {
             this.user = user; this.backend = backend;
             healthy = () -> {
@@ -559,6 +565,16 @@ public final class SystemBootstrap extends Binder {
         @Override public void binderDied() { handler.post(this::close); }
 
         @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
+            if (code == RuntimeProtocol.CANCEL_CAPTURE_RACE) {
+                if (closed || pid < 0 || Binder.getCallingUid() != uid || data.dataSize() > 4096) return false;
+                data.enforceInterface(RuntimeProtocol.BRIDGE);
+                // Oneway calls have no caller PID, so bind cancellation to the established peer.
+                if (data.readLong() != challenge) return false;
+                long race = data.readLong();
+                complete(data);
+                if (race > 0) cancelCaptureRaces(race);
+                return true;
+            }
             if (code == RuntimeProtocol.PARALLEL_NATIVE_CAPTURE || code == RuntimeProtocol.WECHAT_AUTOFILL
                     || code == RuntimeProtocol.ACCESSIBILITY_CAPTURE || code == RuntimeProtocol.CACHED_CAPTURE)
                 return captureParallel(code, data, reply);
@@ -700,7 +716,16 @@ public final class SystemBootstrap extends Binder {
                             int count = data.readInt(); long version = data.readLong(); int mode = data.readInt(), confirm = data.readInt();
                             if (confirm < 0 || confirm > 1) throw new SecurityException("Invalid confirmation plan");
                             Rect confirmBounds = confirm == 1 ? Rect.CREATOR.createFromParcel(data) : null;
-                            Rect refreshedKeyboard = data.dataAvail() == 4 * Integer.BYTES ? Rect.CREATOR.createFromParcel(data) : null;
+                            Rect refreshedKeyboard = data.dataAvail() >= 4 * Integer.BYTES ? Rect.CREATOR.createFromParcel(data) : null;
+                            int clears = 0;
+                            Rect backspace = null;
+                            if (data.dataAvail() == 5 * Integer.BYTES) {
+                                clears = data.readInt();
+                                backspace = Rect.CREATOR.createFromParcel(data);
+                                if (mode != 1 || clears < 1 || clears >= count || clears > 64 || refreshedKeyboard == null
+                                        || backspace.isEmpty() || !refreshedKeyboard.contains(backspace))
+                                    throw new SecurityException("Invalid backspace plan");
+                            }
                             complete(data);
                             if (count < 1 || count > 256 || version != credentialVersion || mode < 0 || mode > 1
                                     || confirm == 1 && mode != 1
@@ -712,6 +737,7 @@ public final class SystemBootstrap extends Binder {
                                 android.util.Log.d("FingerprintPay", "FP320-INPUT-BEGIN app=" + leaseWindow.packageName
                                         + " layoutChanged=" + (authorizedLayoutRevision != windowRevision())
                                         + " keyboardRefreshed=" + (refreshedKeyboard != null));
+                            editableBackspaces = clears; backspaceBounds = backspace;
                             remaining = count; sequence = 0; inputMode = mode; confirmationPending = confirm == 1; authorized = null; break;
                         case RuntimeProtocol.END_EPISODE:
                             SystemWindowAccess.Window ended = requireTarget(data.readStrongBinder(), data.readLong()); complete(data);
@@ -721,13 +747,20 @@ public final class SystemBootstrap extends Binder {
                             attemptedWindows.remove(ended.token); break;
                         case RuntimeProtocol.TAP:
                         case RuntimeProtocol.CHARACTER:
+                            boolean clearingEditable = inputMode == 1 && sequence < editableBackspaces;
+                            boolean characterInput = code == RuntimeProtocol.CHARACTER;
                             if (leaseToken == null || !leaseToken.equals(data.readStrongBinder()) || lease == null || remaining <= 0 || leaseWindow == null || (usesPaymentDim() && !dimmer.inputReady(lease))
-                                    || data.readInt() != sequence || inputMode != (code == RuntimeProtocol.CHARACTER ? 1 : 0)) throw new SecurityException("Input lease unavailable");
+                                    || data.readInt() != sequence || characterInput != (inputMode == 1 && !clearingEditable))
+                                throw new SecurityException("Input lease unavailable");
                             float x = 0, y = 0; int keyCode = 0, metaState = 0;
                             if (code == RuntimeProtocol.CHARACTER) {
                                 keyCode = data.readInt(); metaState = data.readInt();
                                 if (!PrintableKey.accepts(keyCode, metaState)) throw new SecurityException("Printable input required");
-                            } else { x = data.readFloat(); y = data.readFloat(); }
+                            } else {
+                                x = data.readFloat(); y = data.readFloat();
+                                if (clearingEditable && (x != backspaceBounds.exactCenterX() || y != backspaceBounds.exactCenterY()))
+                                    throw new SecurityException("Backspace target changed");
+                            }
                             complete(data);
                             SystemWindowAccess.Window current = target;
                             if (activeBackend() != backend || current == null || current.uid / 100000 != user || !leaseWindow.sameTarget(current)) throw new SecurityException("Input target changed");
@@ -779,19 +812,39 @@ public final class SystemBootstrap extends Binder {
             }
         }
 
+        private void cancelCaptureRaces(long race) {
+            ArrayList<CancellationSignal> canceled = new ArrayList<>();
+            synchronized (activeCaptures) {
+                canceledThrough = Math.max(canceledThrough, race);
+                java.util.Iterator<Map.Entry<CancellationSignal, Long>> entries = activeCaptures.entrySet().iterator();
+                while (entries.hasNext()) {
+                    Map.Entry<CancellationSignal, Long> entry = entries.next();
+                    if (entry.getValue() > race) continue;
+                    canceled.add(entry.getKey());
+                    entries.remove();
+                }
+            }
+            for (CancellationSignal signal : canceled) signal.cancel();
+            if (race != Long.MAX_VALUE) android.util.Log.d("FingerprintPay", "FP320-HOST-RACE-CANCEL attempt=" + race
+                    + " running=" + canceled.size());
+        }
+
         private boolean captureParallel(int code, Parcel data, Parcel reply) {
             boolean nativePath = code == RuntimeProtocol.PARALLEL_NATIVE_CAPTURE;
             boolean autofill = code == RuntimeProtocol.WECHAT_AUTOFILL;
             boolean cached = code == RuntimeProtocol.CACHED_CAPTURE;
             ParcelFileDescriptor destination = null;
             WeChatAutofill.Capture autofillRequest = null;
+            CancellationSignal signal = null;
             String path = nativePath ? "NATIVE" : autofill ? "AUTOFILL" : cached ? "CACHED" : "ACCESSIBILITY";
-            long started = -1;
+            long race = 0, started = -1;
             try {
                 if (Binder.getCallingUid() != uid || data.dataSize() > (autofill || cached ? 8192 : 4096)) return false;
                 data.enforceInterface(RuntimeProtocol.BRIDGE);
                 IBinder token = data.readStrongBinder();
                 long generation = data.readLong();
+                race = data.readLong();
+                if (race < 0) throw new SecurityException("Invalid capture race");
                 SystemWindowAccess.Window window;
                 String[] anchors = null;
                 int format = -1;
@@ -818,32 +871,42 @@ public final class SystemBootstrap extends Binder {
                         if (anchors.length == 0) throw new SecurityException("Missing cached controls");
                     }
                     complete(data);
+                    if (race > 0) {
+                        synchronized (activeCaptures) {
+                            if (race <= canceledThrough) throw new OperationCanceledException();
+                            signal = new CancellationSignal();
+                            activeCaptures.put(signal, race);
+                        }
+                    }
                     if (autofill) {
                         autofillRequest = new WeChatAutofill.Capture(windows, window, generation, anchors);
                         if (!autofillCapture.compareAndSet(null, autofillRequest))
                             throw new IllegalStateException("Autofill capture already pending");
                         if (closed || activeBackend() != backend || targetRevision != generation
                                 || !window.sameTarget(target)) autofillRequest.cancel();
+                        if (signal != null) signal.setOnCancelListener(autofillRequest::cancel);
                     }
                 }
                 // Do not hold the peer lock while the host handles either request.
+                if (signal != null) signal.throwIfCanceled();
                 started = SystemClock.elapsedRealtime();
                 android.util.Log.d("FingerprintPay", "FP320-HOST-CAPTURE-START path=" + path
-                        + " elapsedRealtimeMs=" + started);
+                        + " elapsedRealtimeMs=" + started + " race=" + race);
                 int size = 0;
                 android.os.Bundle structure = null;
                 if (nativePath) {
                     long identity = Binder.clearCallingIdentity();
                     try {
-                        size = windows.capture(window, channel, ViewDebugChannel.Format.values()[format], destination);
+                        size = windows.capture(window, channel, ViewDebugChannel.Format.values()[format], destination, signal);
                     } finally { Binder.restoreCallingIdentity(identity); }
                 } else if (autofill) {
                     structure = autofillRequest.await();
                 } else if (cached) {
-                    structure = AccessibilityPaymentCapture.captureAnchors(windows, window, anchors);
+                    structure = AccessibilityPaymentCapture.captureAnchors(windows, window, anchors, signal);
                 } else {
-                    structure = AccessibilityPaymentCapture.capture(windows, window);
+                    structure = AccessibilityPaymentCapture.capture(windows, window, signal);
                 }
+                if (signal != null) signal.throwIfCanceled();
                 synchronized (this) { validateCapturedTarget(window, generation); }
                 if (autofill) WeChatAutofill.claimTree(structure);
                 reply.writeNoException();
@@ -854,6 +917,11 @@ public final class SystemBootstrap extends Binder {
                 if (reply != null) reply.writeException(new IllegalStateException("Parallel capture unavailable"));
                 return true;
             } finally {
+                if (signal != null) {
+                    synchronized (activeCaptures) { activeCaptures.remove(signal); }
+                    if (signal.isCanceled()) android.util.Log.d("FingerprintPay", "FP320-HOST-CAPTURE-CANCELED path=" + path
+                            + " race=" + race + " elapsedMs=" + (started < 0 ? 0 : SystemClock.elapsedRealtime() - started));
+                }
                 if (autofillRequest != null) autofillCapture.compareAndSet(autofillRequest, null);
                 if (destination != null) try { destination.close(); } catch (java.io.IOException ignored) { }
                 if (started >= 0) android.util.Log.d("FingerprintPay", "FP320-HOST-CAPTURE-END path=" + path
@@ -971,7 +1039,8 @@ public final class SystemBootstrap extends Binder {
             if (window != null && (activeBackend() != backend || !allowed().contains(window.packageName))) window = null;
             cancelStaleAutofill(window, targetRevision);
             try {
-                for (SystemWindowAccess.Window old : new ArrayList<>(observedWindows.values())) if (!windows.registered(old)) {
+                for (SystemWindowAccess.Window old : new ArrayList<>(observedWindows.values())) {
+                    if (!(window != null && window.resumedAfter(old)) && !windows.attemptEnded(old)) continue;
                     observedWindows.remove(old.token);
                     send(RuntimeProtocol.WINDOW_CLOSED, data -> data.writeStrongBinder(old.token));
                 }
@@ -1014,6 +1083,7 @@ public final class SystemBootstrap extends Binder {
             if (android.os.Looper.myLooper() != handler.getLooper()) { handler.post(this::close); return; }
             if (closed) return;
             closed = true;
+            cancelCaptureRaces(Long.MAX_VALUE);
             cancelStaleAutofill(null, targetRevision);
             if (worker != null) {
                 Parcel notice = Parcel.obtain();

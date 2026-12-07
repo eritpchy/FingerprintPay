@@ -68,6 +68,7 @@ public final class JdPaymentAdapter implements PaymentAdapter {
 
         PaymentSnapshot.Key keyboardBounds = tree.bounds(keyboard);
         ViewTree.Node input = null;
+        boolean inputAmbiguous = false;
         List<PaymentSnapshot.Key> keys = new ArrayList<>(11);
         PaymentSnapshot.Key delete = null;
         for (int i = 0; i < tree.nodes.size(); i++) {
@@ -76,7 +77,7 @@ public final class JdPaymentAdapter implements PaymentAdapter {
                     && node.type.endsWith("EditText")) {
                 PaymentSnapshot.Key bounds = tree.bounds(i);
                 if (bounds != null && bounds.bottom <= keyboardBounds.top) {
-                    if (input != null) return null;
+                    inputAmbiguous |= input != null;
                     input = node;
                 }
             }
@@ -90,14 +91,14 @@ public final class JdPaymentAdapter implements PaymentAdapter {
             }
             keys.add(key);
         }
-        if (input == null) return null;
         Map<Character, PaymentSnapshot.Key> digits = NumericKeypadLayout.map(keys, keyboardBounds, delete);
         if (digits == null) return null;
         for (Map.Entry<Character, PaymentSnapshot.Key> digit : digits.entrySet()) {
             Character label = labels.get(digit.getValue().view);
             if (label != null && !label.equals(digit.getKey())) return null;
         }
-        return new Candidate(input.address, tree.nodes.get(keyboard).address,
+        return new Candidate(input == null || inputAmbiguous ? tree.nodes.get(0).address : input.address,
+                tree.nodes.get(keyboard).address,
                 digits, Collections.emptySet(), false, null, keyboardBounds);
     }
 
@@ -109,7 +110,7 @@ public final class JdPaymentAdapter implements PaymentAdapter {
             if (embedded != null) return embedded;
         }
         int keyboard = -1, password = -1, title = -1;
-        boolean verification = textSnapshot(pkg, activity), secure = false;
+        boolean verification = textSnapshot(pkg, activity), secure = false, inputAmbiguous = false;
         for (int i = 0; i < tree.nodes.size(); i++) {
             ViewTree.Node node = tree.nodes.get(i);
             String type = node.type, id = node.resource.substring(node.resource.lastIndexOf('/') + 1);
@@ -125,13 +126,11 @@ public final class JdPaymentAdapter implements PaymentAdapter {
                 secure = id.equals("ll_basic_keyboard");
             }
             if (passwordNode) {
-                if (password >= 0) return null;
+                inputAmbiguous |= password >= 0;
                 password = i;
             }
         }
-        if (keyboard < 0 || password < 0) return null;
-        if (verification && (title < 0 || tree.nodes.get(password).parent < 0
-                || tree.nodes.get(title).parent != tree.nodes.get(tree.nodes.get(password).parent).parent)) return null;
+        if (keyboard < 0 || verification && title < 0) return null;
         Map<Character, PaymentSnapshot.Key> keys = new HashMap<>();
         Set<String> missing = new HashSet<>(), ids = new HashSet<>(), views = new HashSet<>();
         String prefix = "jdpay_keyboard_digital_pwd_";
@@ -150,7 +149,7 @@ public final class JdPaymentAdapter implements PaymentAdapter {
             if (digit == null || digit < '0' || digit > '9' || keys.put(digit, key) != null) return null;
         }
         if (views.size() != 10) return null;
-        return new Candidate(tree.nodes.get(password).address, tree.nodes.get(keyboard).address,
+        return new Candidate(tree.nodes.get(password < 0 || inputAmbiguous ? 0 : password).address, tree.nodes.get(keyboard).address,
                 keys, missing, false, null, tree.bounds(keyboard));
     }
 }

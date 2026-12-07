@@ -1,5 +1,6 @@
 package com.surcumference.fingerprint.runtime.core;
 
+import com.surcumference.fingerprint.runtime.bridge.WeChatParallelCapture;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -15,8 +16,7 @@ public final class NativePaymentAdapter implements PaymentAdapter {
         switch (pkg) {
             case "com.tencent.mm": return activity.contains(".wallet.") || activity.contains(".wallet_core.")
                     || activity.endsWith(".framework.app.UIPageFragmentActivity")
-                    || activity.endsWith(".WxaLiteAppLiteUI") || activity.endsWith(".WxaLiteAppTransparentLiteUI")
-                    || activity.endsWith(".WxaLiteAppPayTransparentLiteUI");
+                    || WeChatParallelCapture.litePayment(activity);
             case "com.tencent.mobileqq": return activity.contains(".qwallet.")
                     || activity.endsWith(".QWalletToolFragmentActivity") || activity.endsWith(".QWalletPluginProxyActivity");
             case "com.unionpay": return activity.endsWith(".PayWalletActivity");
@@ -39,22 +39,18 @@ public final class NativePaymentAdapter implements PaymentAdapter {
             return alipay.recognize(pkg, version, activity, tree, labels);
         if ("com.unionpay".equals(pkg)) return UnionPayKeyboard.recognize(version, activity, tree);
         boolean wechatForm = "com.tencent.mm".equals(pkg) && activity.endsWith(".framework.app.UIPageFragmentActivity");
-        if (wechatForm && !hasWeChatPasswordForm(tree)) return null;
-        String prefix = null, keyboard = null, password = null;
-        boolean numeric = true;
+        String prefix = null, keyboard = null;
         switch (pkg) {
             case "com.tencent.mm":
                 prefix = "tenpay_keyboard_"; break;
             case "com.tencent.mobileqq":
-                keyboard = "MyKeyboardWindow"; password = "PasswordEditText"; break;
+                keyboard = "MyKeyboardWindow"; break;
             default: return null;
         }
         int root = -1;
-        boolean hasPassword = password == null;
         for (int i = 0; i < tree.nodes.size(); i++) {
             ViewTree.Node node = tree.nodes.get(i);
             if (!tree.visible(i)) continue;
-            if (password != null && node.type.endsWith("." + password)) hasPassword = true;
             if (keyboard != null && node.type.endsWith("." + keyboard)) {
                 if (root >= 0) return null;
                 root = i;
@@ -96,7 +92,7 @@ public final class NativePaymentAdapter implements PaymentAdapter {
             }
             if (!keys.isEmpty() || root < 0) return null;
         }
-        if (root < 0 || !hasPassword) return null;
+        if (root < 0) return null;
         for (int i = 0; i < tree.nodes.size(); i++) {
             if (!tree.descendant(i, root) || !tree.visible(i)) continue;
             ViewTree.Node label = tree.nodes.get(i);
@@ -110,10 +106,10 @@ public final class NativePaymentAdapter implements PaymentAdapter {
                 missing.add(label.address); continue;
             }
             if (character == null) continue;
-            if (numeric && (character < '0' || character > '9')) continue;
+            if (character < '0' || character > '9') continue;
             if (keys.put(character, tree.key(target)) != null) return null;
         }
-        if (numeric && missing.isEmpty() && keys.size() != 10) return null;
+        if (missing.isEmpty() && keys.size() != 10) return null;
         return candidate(tree, root, keys, missing);
     }
 
@@ -136,21 +132,6 @@ public final class NativePaymentAdapter implements PaymentAdapter {
             keyboard = parent; matched++;
         }
         return matched == 10 ? keyboard : -1;
-    }
-
-    private static boolean hasWeChatPasswordForm(ViewTree tree) {
-        int form = -1, inputs = 0;
-        for (int i = 0; i < tree.nodes.size(); i++) {
-            if (tree.visible(i) && tree.nodes.get(i).type.endsWith(".EditHintPasswdView")) {
-                if (form >= 0) return false;
-                form = i;
-            }
-        }
-        if (form < 0) return false;
-        for (int i = form + 1; i < tree.nodes.size(); i++)
-            if (tree.descendant(i, form) && tree.visible(i)
-                    && tree.nodes.get(i).type.endsWith(".TenpaySecureEditText")) inputs++;
-        return inputs == 1;
     }
 
 }

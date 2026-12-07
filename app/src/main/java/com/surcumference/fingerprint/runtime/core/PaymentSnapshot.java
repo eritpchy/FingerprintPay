@@ -57,8 +57,9 @@ public final class PaymentSnapshot {
     public final InputState input;
     public final int inputLength;
     public final KeyCadence cadence;
-    public final Key keyboard, confirmation;
+    public final Key keyboard, confirmation, backspace;
     public final Map<Character, Key> keys;
+    public final boolean inputIdentified;
     public final boolean portrait, floating;
 
     public PaymentSnapshot(WindowIdentity window, String container, long capturedAt,
@@ -85,6 +86,22 @@ public final class PaymentSnapshot {
     public PaymentSnapshot(WindowIdentity window, String container, long capturedAt,
                            long inputRevision, long credentialVersion, InputState input,
                            Map<Character, Key> keys, boolean portrait, boolean floating, int inputLength, KeyCadence cadence, Key keyboard, Key confirmation) {
+        this(window, container, capturedAt, inputRevision, credentialVersion, input, keys, portrait, floating,
+                inputLength, cadence, keyboard, confirmation, null);
+    }
+
+    public PaymentSnapshot(WindowIdentity window, String container, long capturedAt,
+                           long inputRevision, long credentialVersion, InputState input,
+                           Map<Character, Key> keys, boolean portrait, boolean floating, int inputLength,
+                           KeyCadence cadence, Key keyboard, Key confirmation, Key backspace) {
+        this(window, container, capturedAt, inputRevision, credentialVersion, input, keys, portrait, floating,
+                inputLength, cadence, keyboard, confirmation, backspace, inputLength >= 0 || input == InputState.NONEMPTY);
+    }
+
+    public PaymentSnapshot(WindowIdentity window, String container, long capturedAt,
+                           long inputRevision, long credentialVersion, InputState input,
+                           Map<Character, Key> keys, boolean portrait, boolean floating, int inputLength,
+                           KeyCadence cadence, Key keyboard, Key confirmation, Key backspace, boolean inputIdentified) {
         if (window == null || container == null || container.isEmpty() || capturedAt < 0
                 || inputRevision < 0 || credentialVersion < 0 || input == null || keys == null || inputLength < -1
                 || cadence == null || confirmation != null && (cadence != KeyCadence.EDITABLE || confirmation.editable())
@@ -114,7 +131,14 @@ public final class PaymentSnapshot {
         this.inputRevision = inputRevision;
         this.credentialVersion = credentialVersion;
         this.input = input; this.inputLength = inputLength;
+        this.inputIdentified = inputIdentified;
         this.cadence = cadence; this.keyboard = keyboard; this.confirmation = confirmation;
+        if (backspace != null && (backspace.editable()
+                || keyboard == null || !within(backspace, keyboard))) backspace = null;
+        for (Key key : copy.values()) {
+            if (backspace != null && backspace.overlaps(key)) backspace = null;
+        }
+        this.backspace = backspace;
         this.keys = Collections.unmodifiableMap(copy);
         this.portrait = portrait;
         this.floating = floating;
@@ -128,13 +152,20 @@ public final class PaymentSnapshot {
 
     public boolean stableWith(PaymentSnapshot other) {
         return samePage(other) && java.util.Objects.equals(keyboard, other.keyboard)
-                && java.util.Objects.equals(confirmation, other.confirmation) && input == other.input && inputLength == other.inputLength && keys.equals(other.keys)
+                && java.util.Objects.equals(confirmation, other.confirmation) && keys.equals(other.keys)
+                && (cadence != KeyCadence.EDITABLE || input == other.input && inputLength == other.inputLength)
                 && portrait == other.portrait && floating == other.floating;
+    }
+
+    int backspacePresses(int passwordLength) {
+        int limit = cadence == KeyCadence.EDITABLE ? 64 : 6;
+        if (backspace == null || !inputIdentified || input == InputState.EMPTY) return 0;
+        int count = inputLength >= 0 ? inputLength : cadence == KeyCadence.EDITABLE ? passwordLength : limit;
+        return Math.min(count, Math.min(limit, 256 - passwordLength));
     }
 
     public boolean canRefreshAfterAuthentication(PaymentSnapshot other) {
         if (other == null || !window.equals(other.window) || credentialVersion != other.credentialVersion
-                || inputLength != 0 || other.inputLength != 0
                 || portrait != other.portrait || floating != other.floating)
             return false;
         if (cadence == KeyCadence.EDITABLE || other.cadence == KeyCadence.EDITABLE) {
@@ -150,10 +181,14 @@ public final class PaymentSnapshot {
         if (keys.size() != 10) return false;
         for (char digit = '0'; digit <= '9'; digit++) {
             Key key = keys.get(digit);
-            if (key == null || keyboard != null && (key.left < keyboard.left || key.right > keyboard.right
-                    || key.top < keyboard.top || key.bottom > keyboard.bottom)) return false;
+            if (key == null || keyboard != null && !within(key, keyboard)) return false;
         }
         return true;
+    }
+
+    private static boolean within(Key key, Key keyboard) {
+        return key.left >= keyboard.left && key.right <= keyboard.right
+                && key.top >= keyboard.top && key.bottom <= keyboard.bottom;
     }
 
     public boolean sameRelativePaymentLayout(PaymentSnapshot other) {

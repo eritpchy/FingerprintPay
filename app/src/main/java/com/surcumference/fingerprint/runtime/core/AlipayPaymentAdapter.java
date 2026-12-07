@@ -28,7 +28,7 @@ public final class AlipayPaymentAdapter implements PaymentAdapter {
         Set<String> keys = new HashSet<>();
         for (int i = keyboard + 1; i < tree.nodes.size() && tree.descendant(i, keyboard); i++)
             keys.add(id(tree.nodes.get(i)));
-        return longForm(keys) && keys.contains("key_del1");
+        return longForm(keys);
     }
 
     private static boolean explicitlyHidden(ViewTree.Node node) {
@@ -64,7 +64,7 @@ public final class AlipayPaymentAdapter implements PaymentAdapter {
                 if (input != null || !node.flag("focus:isFocused") || tree.key(i) == null) return null;
                 input = node.address;
             }
-            return input == null || !controls.contains("key_del1") ? null : new Candidate(input,
+            return input == null ? null : new Candidate(input,
                     tree.nodes.get(keyboard).address, Collections.emptyMap(), Collections.emptySet(), false, input, tree.bounds(keyboard));
         }
         Map<Character, PaymentSnapshot.Key> keys = new HashMap<>();

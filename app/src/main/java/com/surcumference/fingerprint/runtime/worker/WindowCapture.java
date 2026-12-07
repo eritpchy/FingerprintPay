@@ -24,6 +24,10 @@ final class WindowCapture implements AutoCloseable {
     }
 
     byte[] read(WorkerBridge.Target target, int format, boolean parallel) throws Exception {
+        return read(target, format, parallel, 0);
+    }
+
+    byte[] read(WorkerBridge.Target target, int format, boolean parallel, long race) throws Exception {
         long started = SystemClock.elapsedRealtime();
         ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
         Future<byte[]> pending = null;
@@ -49,7 +53,7 @@ final class WindowCapture implements AutoCloseable {
                 } finally { Arrays.fill(block, (byte) 0); bytes.wipe(); }
             });
             phase = "BRIDGE";
-            expected = bridge.capture(target, format, pipe[1], parallel);
+            expected = bridge.capture(target, format, pipe[1], parallel, race);
             phase = "DRAIN";
             pipe[1].close();
             byte[] payload = pending.get(1, TimeUnit.SECONDS);

@@ -18,9 +18,8 @@ public final class ObservationLoop implements AutoCloseable {
     }
 
     private static final int MAX_STABILITY_SAMPLES = 20;
-    private static final int MAX_INITIAL_SAMPLES = 32;
     private static final int MAX_CAPTURE_FAILURES = 32;
-    private static final long INITIAL_WAIT_MS = 10000;
+    public static final long INITIAL_WAIT_MS = 10000;
     private static final long CAPTURE_RECOVERY_WINDOW_MS = 60000;
     // Closing the pipe does not cancel the host's asynchronous view export.
     private static final long CAPTURE_RECOVERY_MS = 750;
@@ -115,8 +114,8 @@ public final class ObservationLoop implements AutoCloseable {
                 if (snapshot != null && !snapshotPublished) samples = 0;
                 snapshotPublished |= snapshot != null;
                 if (port.observed(target, snapshot)) {
-                    if (!snapshotPublished && ++samples < MAX_INITIAL_SAMPLES && scheduler.now() < initialDeadline)
-                        scheduleSample(samples < 6 ? 0 : 250);
+                    if (!snapshotPublished && scheduler.now() < initialDeadline)
+                        scheduleSample(++samples < 6 ? 0 : 250);
                     else if (snapshotPublished && ++samples < MAX_STABILITY_SAMPLES) scheduleSample();
                     else invalidate(PaymentSessionEngine.Reason.TIMEOUT);
                 }

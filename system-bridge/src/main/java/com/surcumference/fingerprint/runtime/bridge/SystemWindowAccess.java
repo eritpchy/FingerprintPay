@@ -468,8 +468,13 @@ public final class SystemWindowAccess {
 
     int capture(Window target, ViewDebugChannel channel, ViewDebugChannel.Format format,
                 ParcelFileDescriptor destination) throws Exception {
+        return capture(target, channel, format, destination, null);
+    }
+
+    int capture(Window target, ViewDebugChannel channel, ViewDebugChannel.Format format,
+                ParcelFileDescriptor destination, android.os.CancellationSignal signal) throws Exception {
         if (!registered(target)) throw new IllegalStateException("Capture window closed");
-        int bytes = channel.transfer(target.client, format, destination);
+        int bytes = channel.transfer(target.client, format, destination, signal);
         if (!registered(target)) throw new IllegalStateException("Capture window closed");
         return bytes;
     }

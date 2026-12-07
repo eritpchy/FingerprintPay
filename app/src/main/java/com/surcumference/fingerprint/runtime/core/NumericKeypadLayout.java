@@ -11,7 +11,8 @@ public final class NumericKeypadLayout {
 
     public static Map<Character, PaymentSnapshot.Key> map(List<PaymentSnapshot.Key> keys, PaymentSnapshot.Key keyboard,
                                                           PaymentSnapshot.Key delete) {
-        if (keys.size() != 11 || delete == null) return null;
+        int digitCount = 10;
+        if (keys.size() != digitCount + (delete == null ? 0 : 1)) return null;
         List<PaymentSnapshot.Key> ordered = new ArrayList<>(keys);
         Collections.sort(ordered, (first, second) -> Double.compare(centerY(first), centerY(second)));
         double[] columns = new double[3];
@@ -19,7 +20,7 @@ public final class NumericKeypadLayout {
         int previousBottom = keyboard.top;
         for (int row = 0, start = 0; row < 4; row++, start += 3) {
             boolean bottom = row == 3;
-            List<PaymentSnapshot.Key> line = ordered.subList(start, start + (bottom ? 2 : 3));
+            List<PaymentSnapshot.Key> line = ordered.subList(start, bottom ? ordered.size() : start + 3);
             Collections.sort(line, (first, second) -> Double.compare(centerX(first), centerX(second)));
             double rowCenter = centerY(line.get(0));
             int rowBottom = 0, right = keyboard.left;
@@ -41,7 +42,7 @@ public final class NumericKeypadLayout {
             previousBottom = rowBottom;
         }
         Map<Character, PaymentSnapshot.Key> digits = new HashMap<>();
-        for (int i = 0; i < ordered.size() - 1; i++)
+        for (int i = 0; i < digitCount; i++)
             digits.put(i == 9 ? '0' : (char) ('1' + i), ordered.get(i));
         return digits;
     }

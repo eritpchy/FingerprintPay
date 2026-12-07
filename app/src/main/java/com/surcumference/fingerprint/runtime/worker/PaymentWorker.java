@@ -79,6 +79,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
                 windowChanged(target);
             }
             public void closed(IBinder window) {
+                snapshots.endCaptureSession(window);
                 Episode ended = episodes.remove(window);
                 if (ended != null && ended == active) windowChanged(null);
             }
@@ -105,7 +106,10 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
                 || active != null && !active.target.token.equals(target.token)) {
             watchTarget = null; sampling = false; handler.removeCallbacks(watch);
             invalidate(PaymentSessionEngine.Reason.WINDOW_CHANGED);
-            episodes.clear(); active = null;
+            for (java.util.Iterator<Episode> iterator = episodes.values().iterator(); iterator.hasNext();) {
+                if (!iterator.next().attempted) iterator.remove();
+            }
+            active = null;
         }
         if (!accepted || enrollment) {
             observedMethodList = null;
@@ -113,6 +117,16 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         }
         if (watchTarget != null) watchTarget = target;
         if (active != null && active.target.identity.equals(target.identity) && busy(active)) return;
+        Episode existing = episodes.get(target.token);
+        if (existing != null && existing.attempted && !existing.ended) {
+            if (active == existing && busy(existing)) invalidate(PaymentSessionEngine.Reason.WINDOW_CHANGED);
+            if (active == null) Log.i("FingerprintPay", "FP320-WINDOW-ATTEMPT_RETAINED app=" + target.identity.packageName);
+            active = existing;
+            watchTarget = target;
+            sampling = false;
+            scheduleWatch();
+            return;
+        }
         sampling = true; handler.removeCallbacks(watch);
         observation.windowChanged(target.identity);
     }
@@ -165,6 +179,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         if (!episode.ended && (probe.selecting || withdrawn && now - episode.missingSince >= 100)) {
             invalidate(PaymentSessionEngine.Reason.WINDOW_CHANGED);
             bridge.endEpisode(target);
+            snapshots.endCaptureSession(target.token);
             episode.ended = true;
         }
         if (episode.ended && !probe.selecting && probe.payment) {
@@ -227,6 +242,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         if (!selecting) observedMethodList = null;
         else if (active == null && !authenticationOwned && input == null && !target.identity.equals(observedMethodList)) {
             bridge.endEpisode(target);
+            snapshots.endCaptureSession(target.token);
             observedMethodList = target.identity;
         }
     }
@@ -258,7 +274,6 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             return true;
         boolean flybird = android13FlybirdKeypad(snapshot);
         if ((episode == null || !episode.attempted) && snapshot.credentialVersion > 0
-                && snapshot.input != PaymentSnapshot.InputState.NONEMPTY
                 && (flybird || PaymentResourceAnchors.preferForTarget(target) && snapshots.usesDirectAnchors(window))) {
             if (pendingAnchor == null || !pendingAnchor.stableWith(snapshot)) {
                 if (flybird && pendingAnchor != null && pendingAnchor.samePage(snapshot))
@@ -274,7 +289,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             episode = new Episode(target); episodes.put(target.token, episode);
         }
         active = episode; episode.snapshot = snapshot;
-        if (episode.controls == null) episode.controls = snapshots.controls(snapshot.container);
+        if (episode.controls == null) episode.controls = snapshots.controls(snapshot);
         watchTarget = target;
         if (snapshot.credentialVersion > 0 && !bridge.inputAvailable()) {
             Log.w("FingerprintPay", "FP320-INPUT-UNAVAILABLE app=" + target.identity.packageName);
@@ -405,8 +420,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             PaymentSnapshot previous = null;
             for (int retry = 0; retry < 2 && !original.stableWith(current); retry++) {
                 if (current != null && (!authentication.window.equals(current.window)
-                        || authentication.credentialVersion != current.credentialVersion
-                        || current.input == PaymentSnapshot.InputState.NONEMPTY)) break;
+                        || authentication.credentialVersion != current.credentialVersion)) break;
                 if (previous != null && previous.stillCoversControlCenters(current)
                         && previous.capturedAt < current.capturedAt) break;
                 previous = original.canRefreshAfterAuthentication(current) ? current : null;
@@ -429,10 +443,6 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             password = (cipher == null ? credentials.softwareCipher().decrypt(record, owner.keyNamespace(), owner.userId, authentication.window.packageName)
                     : TeePasswordCipher.decrypt(cipher, record)).toCharArray();
             authorizationStage = "beginInput";
-            PaymentSnapshot.Key confirm = current.confirmation;
-            bridge.beginInput(password.length, authentication.credentialVersion, current.cadence == PaymentSnapshot.KeyCadence.EDITABLE,
-                    confirm == null ? null : new Rect(confirm.left, confirm.top, confirm.right, confirm.bottom),
-                    layoutRefreshed ? keyboardBounds(current) : null);
             input = new InputController(episode.engine, new InputController.Port() {
                 public PaymentSnapshot snapshot() throws Exception {
                     long started = SystemClock.elapsedRealtime();
@@ -441,12 +451,23 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
                 }
                 public long now() { return SystemClock.elapsedRealtime(); }
                 public boolean leaseValid() { return bridge.leaseValid(); }
+                public void begin(PaymentSessionEngine.InputPlan plan, PaymentSnapshot snapshot) throws Exception {
+                    boolean editable = snapshot.cadence == PaymentSnapshot.KeyCadence.EDITABLE;
+                    int editableBackspaces = editable ? plan.backspaces() : 0;
+                    bridge.beginInput(plan.actions(), authentication.credentialVersion, editable, rect(snapshot.confirmation),
+                            !original.stableWith(snapshot) || editableBackspaces > 0 ? keyboardBounds(snapshot) : null,
+                            editableBackspaces, editableBackspaces > 0 ? rect(snapshot.backspace) : null);
+                    Log.i("FingerprintPay", "FP320-INPUT-PLAN app=" + authentication.window.packageName
+                            + " state=" + snapshot.input + " inputFound=" + snapshot.inputIdentified
+                            + " backspaceFound=" + (snapshot.backspace != null)
+                            + " clearCount=" + plan.backspaces());
+                }
                 public boolean dispatch(PaymentSessionEngine.InputPermit permit) throws Exception {
                     long started = SystemClock.elapsedRealtime();
                     try {
                         boolean sent = permit.key.editable() ? bridge.character(permit.key.keyCode, permit.key.metaState)
                                 : bridge.tap((permit.key.left + permit.key.right) / 2f, (permit.key.top + permit.key.bottom) / 2f);
-                        if (sent) {
+                        if (sent && !permit.backspace) {
                             if (dispatchedKeys++ == 0) firstKeyMillis = SystemClock.elapsedRealtime() - authorizationAt;
                         }
                         return sent;
@@ -478,7 +499,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         String pkg = snapshot.window.packageName;
         return android.os.Build.VERSION.SDK_INT == 33
                 && ("com.eg.android.AlipayGphone".equals(pkg) || "com.taobao.taobao".equals(pkg))
-                && snapshot.inputLength == 0 && snapshot.keys.size() == 10
+                && snapshot.keys.size() == 10
                 && snapshot.container.startsWith("accessibility-keyboard-");
     }
 
@@ -508,10 +529,13 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
 
     private static Rect keyboardBounds(PaymentSnapshot snapshot) {
         PaymentSnapshot.Key keyboard = snapshot.keyboard;
-        if (keyboard != null) return new Rect(keyboard.left, keyboard.top, keyboard.right, keyboard.bottom);
+        if (keyboard != null) return rect(keyboard);
         Rect bounds = new Rect();
         for (PaymentSnapshot.Key key : snapshot.keys.values()) bounds.union(key.left, key.top, key.right, key.bottom);
         return bounds;
+    }
+    private static Rect rect(PaymentSnapshot.Key key) {
+        return key == null ? null : new Rect(key.left, key.top, key.right, key.bottom);
     }
     private void inputStep() { if (input != null && input.step()) handler.postDelayed(step, input.delayMillis()); }
     @Override public void invalidated(PaymentSessionEngine.Reason reason) {
