@@ -16,6 +16,12 @@ public final class RuntimeProtocol {
     public static final int STARTING = 0, ACTIVE = 1, CONFLICT = 2, UNSUPPORTED = 3, FAILED = 4;
     public static final int WECHAT_AUTOFILL = 16, PARALLEL_NATIVE_CAPTURE = 17, ACCESSIBILITY_CAPTURE = 18;
     public static final int CACHED_CAPTURE = 19;
+    public static final String CAPTURE_RETRY = "captureRetry";
+    static android.os.Bundle capturePending(String reason) {
+        android.os.Bundle result = new android.os.Bundle();
+        result.putString(CAPTURE_RETRY, reason);
+        return result;
+    }
     public static final String APK = "com.surcumference.fingerprintpay";
     public static final String SERVICE = "com.surcumference.fingerprint.runtime.worker.RuntimeService";
     public static final String REGISTER = "com.surcumference.fingerprint.runtime.REGISTER";

@@ -69,7 +69,7 @@ final class AccessibilityPaymentCapture {
             task = READER.submit(() -> sample(windows, target, started + CAPTURE_LIMIT_MS, anchors));
         } catch (RejectedExecutionException busy) {
             report(target, "schedule", "READER_BUSY", null, started);
-            return null;
+            return anchors == null ? null : RuntimeProtocol.capturePending("READER_BUSY");
         }
         try {
             return task.get(CAPTURE_LIMIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
@@ -116,10 +116,7 @@ final class AccessibilityPaymentCapture {
             root = rootOf(reader.id, manager, target, deadline, retryableRoot ? ANCHOR_ROOT_WAIT_MS : ROOT_WAIT_MS, registered);
             if (root == null) {
                 reason = registered[0] ? "ROOT_UNAVAILABLE" : "WINDOW_NOT_REGISTERED";
-                if (!retryableRoot) return null;
-                Bundle pending = new Bundle();
-                pending.putBoolean("anchorRootPending", true);
-                return pending;
+                return anchors == null ? null : RuntimeProtocol.capturePending("ANCHOR_ROOT_PENDING");
             }
             stage = "tree";
             scan = new Scan(target, root, deadline);
@@ -127,7 +124,7 @@ final class AccessibilityPaymentCapture {
             else if (!scan.readAnchors(root, anchors)) {
                 stage = "anchors";
                 reason = "NO_VISIBLE_ANCHOR";
-                return null;
+                return RuntimeProtocol.capturePending(reason);
             }
             if (!activity.equals(windows.activityToken(target))) {
                 reason = "ACTIVITY_CHANGED";
@@ -136,6 +133,8 @@ final class AccessibilityPaymentCapture {
             Bundle result = scan.result();
             stage = result == null ? "controls" : "complete";
             reason = result == null ? scan.incompleteReason() : null;
+            if (anchors != null && ("INPUT_NOT_FOUND".equals(reason) || "KEYPAD_INCOMPLETE".equals(reason)))
+                return RuntimeProtocol.capturePending(reason);
             return result;
         } catch (Exception unavailable) {
             reason = unavailable.getClass().getSimpleName();
@@ -609,6 +608,7 @@ final class AccessibilityPaymentCapture {
             if (inputId == null) return "INPUT_NOT_FOUND";
             if (length < 0 && !opaqueUnionPay) return "INPUT_LENGTH_UNKNOWN";
             if (longForm) return "CONFIRMATION_UNAVAILABLE";
+            if (!jdVerification && digits < 10) return "KEYPAD_INCOMPLETE";
             return "KEYPAD_INVALID";
         }
 

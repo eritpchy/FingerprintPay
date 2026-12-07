@@ -7,20 +7,25 @@ import android.os.SystemClock;
 import android.util.Log;
 import com.surcumference.fingerprint.runtime.bridge.CapturePolicy;
 import com.surcumference.fingerprint.runtime.bridge.ControlAnchors;
+import com.surcumference.fingerprint.runtime.bridge.RuntimeProtocol;
 import com.surcumference.fingerprint.runtime.core.*;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 final class PaymentSnapshots implements AutoCloseable {
     private static final CaptureProvider NATIVE = new NativeCapture();
@@ -28,9 +33,33 @@ final class PaymentSnapshots implements AutoCloseable {
     private static final CaptureProvider ACCESSIBILITY = new AccessibilityCapture();
     private static final CaptureProvider CACHED = new CachedCapture();
     private static final CaptureProvider[] PROVIDERS = {CACHED, NATIVE, AUTOFILL, ACCESSIBILITY};
+    private static final int FAST_RETRY_LIMIT = 6;
+    private static final long FAST_RETRY_INTERVAL_MS = 200;
+    private static final long FAST_RETRY_WINDOW_MS = 3500;
+    private final Map<IBinder, FastRetries> fastRetries = new HashMap<>();
     private final WindowCapture capture;
     private final WorkerBridge bridge;
     private final PaymentControlCache cache;
+
+    private static final class FastRetries {
+        final long deadline = SystemClock.elapsedRealtime() + FAST_RETRY_WINDOW_MS;
+        private int cached, autofill;
+
+        synchronized boolean available(CaptureProvider provider) {
+            return (provider == CACHED ? cached : autofill) < FAST_RETRY_LIMIT;
+        }
+
+        synchronized boolean take(CaptureProvider provider) {
+            if (SystemClock.elapsedRealtime() >= deadline || !available(provider)) return false;
+            if (provider == CACHED) cached++;
+            else autofill++;
+            return true;
+        }
+    }
+
+    void endCaptureSession(IBinder window) {
+        fastRetries.remove(window);
+    }
     private String[] learnedAnchors;
     private boolean cachedAutofill;
     private boolean builtInAnchors;
@@ -431,9 +460,9 @@ final class PaymentSnapshots implements AutoCloseable {
         if (!currentWindow(target)) return null;
         appVersion = version;
         Bundle result = bridge.cachedControls(target, anchors);
-        if (result != null && result.getBoolean("anchorRootPending")) {
+        if (result != null && result.containsKey(RuntimeProtocol.CAPTURE_RETRY)) {
             stage = "accessibility-window";
-            failure = "ANCHOR_ROOT_PENDING";
+            failure = result.getString(RuntimeProtocol.CAPTURE_RETRY);
             return null;
         }
         return structuredSnapshot(target, credentialVersion, result, CapturePath.CACHED, confirming);
@@ -625,10 +654,13 @@ final class PaymentSnapshots implements AutoCloseable {
         long attempt = ++captureAttempt;
         if (required != null && required != CACHED)
             return captureCandidate(fork(), target, version, credentialVersion, confirming, required, attempt);
+        boolean retryFast = required == null && !confirming && target.format == 1
+                && ("com.tencent.mm".equals(target.identity.packageName) || PaymentResourceAnchors.unionPay(target));
         boolean preferAnchors = PaymentResourceAnchors.preferForTarget(target);
         boolean triedAnchors = required == CACHED || preferAnchors && hasControlAnchors(target, version);
+        String cachedFailure = null;
         if (triedAnchors && preferAnchors) {
-            for (int i = 0; i < 2; i++) {
+            for (int i = 0; i < (retryFast ? 1 : 2); i++) {
                 if (!currentWindow(target)) return null;
                 if (i > 0) attempt = ++captureAttempt;
                 PaymentSnapshots branch = fork();
@@ -640,6 +672,7 @@ final class PaymentSnapshots implements AutoCloseable {
                 } catch (Exception unavailable) {
                     break;
                 }
+                cachedFailure = branch.failure;
                 if (!"ANCHOR_ROOT_PENDING".equals(branch.failure)) break;
             }
             if (!currentWindow(target)) return null;
@@ -651,35 +684,101 @@ final class PaymentSnapshots implements AutoCloseable {
         }
         ExecutorCompletionService<CaptureResult> completion = new ExecutorCompletionService<>(parallelPool());
         // Let a started export drain within its bridge deadline so a fast result cannot truncate it.
-        Future<CaptureResult> original = null;
-        int submitted = 0;
+        Future<CaptureResult> original = NATIVE.supports(target)
+                ? submit(completion, target, version, credentialVersion, confirming, NATIVE, attempt) : null;
+        FastRetries budget = null;
+        if (retryFast && original != null) {
+            budget = fastRetries.get(target.token);
+            if (budget == null) {
+                budget = new FastRetries();
+                fastRetries.put(target.token, budget);
+            }
+        }
+        AtomicBoolean racing = new AtomicBoolean(true);
+        int submitted = original == null ? 0 : 1;
         for (CaptureProvider provider : PROVIDERS) {
-            if (!provider.supports(target)) continue;
-            if (provider == CACHED && (triedAnchors || !hasControlAnchors(target, version))) continue;
-            Future<CaptureResult> job = submit(completion, target, version, credentialVersion, confirming, provider, attempt);
-            if (provider == NATIVE) original = job;
+            if (provider == NATIVE || !provider.supports(target)) continue;
+            boolean retries = budget != null && (provider == CACHED || provider == AUTOFILL)
+                    && budget.available(provider) && SystemClock.elapsedRealtime() < budget.deadline;
+            if (provider == CACHED && (!hasControlAnchors(target, version) || triedAnchors && !retries)) continue;
+            if (provider == CACHED && triedAnchors && !retryable(cachedFailure)) continue;
+            Future<CaptureResult> job = retries
+                    ? submitFast(completion, target, version, credentialVersion, provider, attempt,
+                    provider == CACHED && triedAnchors ? cachedFailure : null, original, racing, budget)
+                    : submit(completion, target, version, credentialVersion, confirming, provider, attempt);
             if (job != null) submitted++;
         }
         ExecutionException nativeFailure = null;
-        for (int i = 0; i < submitted; i++) {
-            Future<CaptureResult> finished = completion.take();
-            try {
-                CaptureResult candidate = finished.get();
-                if (candidate != null && isCurrent(target, candidate.snapshot)) return candidate;
-            } catch (ExecutionException unavailable) {
-                if (finished == original) nativeFailure = unavailable;
+        try {
+            for (int i = 0; i < submitted; i++) {
+                Future<CaptureResult> finished = completion.take();
+                try {
+                    CaptureResult candidate = finished.get();
+                    if (candidate != null && isCurrent(target, candidate.snapshot)) return candidate;
+                } catch (ExecutionException unavailable) {
+                    if (finished == original) nativeFailure = unavailable;
+                }
             }
+        } finally {
+            racing.set(false);
         }
         if (nativeFailure != null) throw nativeFailure;
         return null;
+    }
+
+    private Future<CaptureResult> submitFast(ExecutorCompletionService<CaptureResult> completion,
+                                             WorkerBridge.Target target, long version, long credentialVersion,
+                                             CaptureProvider provider, long firstAttempt, String initialFailure,
+                                             Future<CaptureResult> original, AtomicBoolean racing, FastRetries budget) {
+        PaymentSnapshots baseline = fork();
+        long firstRetry = captureAttempt + 1;
+        captureAttempt += FAST_RETRY_LIMIT;
+        return submit(completion, () -> {
+            PaymentSnapshots branch = baseline.fork();
+            CaptureResult result = initialFailure == null
+                    ? captureCandidate(branch, target, version, credentialVersion, false, provider, firstAttempt) : null;
+            String reason = initialFailure == null ? branch.failure : initialFailure;
+            for (int i = 0; result == null && retryable(reason) && budget.available(provider)
+                    && racing.get() && currentWindow(target); i++) {
+                long wait = Math.min(FAST_RETRY_INTERVAL_MS, budget.deadline - SystemClock.elapsedRealtime());
+                if (wait <= 0) break;
+                try {
+                    original.get(wait, TimeUnit.MILLISECONDS);
+                    break;
+                } catch (ExecutionException | CancellationException ended) {
+                    break;
+                } catch (TimeoutException pending) {
+                    if (original.isDone() || !racing.get() || !currentWindow(target) || !budget.take(provider)) break;
+                }
+                long attempt = firstRetry + i;
+                Log.i("FingerprintPay", "FP320-FAST-RETRY app=" + target.identity.packageName + " path=" + provider.path()
+                        + " attempt=" + attempt + " reason=" + reason);
+                branch = baseline.fork();
+                result = captureCandidate(branch, target, version, credentialVersion, false, provider, attempt);
+                reason = branch.failure;
+            }
+            return result;
+        });
+    }
+
+    private static boolean retryable(String reason) {
+        return "ANCHOR_ROOT_PENDING".equals(reason) || "NO_VISIBLE_ANCHOR".equals(reason)
+                || "INPUT_NOT_FOUND".equals(reason) || "KEYPAD_INCOMPLETE".equals(reason) || "READER_BUSY".equals(reason)
+                || "AUTOFILL_BUSY".equals(reason) || "AUTOFILL_REQUEST_REJECTED".equals(reason)
+                || "INCOMPLETE_CONTROLS".equals(reason);
     }
 
     private Future<CaptureResult> submit(ExecutorCompletionService<CaptureResult> completion,
                                          WorkerBridge.Target target, long version, long credentialVersion,
                                          boolean confirming, CaptureProvider provider, long attempt) {
         PaymentSnapshots branch = fork();
+        return submit(completion, () -> captureCandidate(branch, target, version, credentialVersion, confirming, provider, attempt));
+    }
+
+    private Future<CaptureResult> submit(ExecutorCompletionService<CaptureResult> completion,
+                                         java.util.concurrent.Callable<CaptureResult> job) {
         try {
-            return completion.submit(() -> captureCandidate(branch, target, version, credentialVersion, confirming, provider, attempt));
+            return completion.submit(job);
         } catch (java.util.concurrent.RejectedExecutionException busy) {
             return null;
         }
@@ -698,6 +797,11 @@ final class PaymentSnapshots implements AutoCloseable {
                 snapshot = bridge.weChatAutofill(target);
             }
             if (snapshot == null) return null;
+            String pending = snapshot.getString(RuntimeProtocol.CAPTURE_RETRY);
+            if (pending != null && !snapshot.getBoolean("incomplete")) {
+                failure = pending;
+                return null;
+            }
             cachedAutofill = snapshot.getBoolean("validatedAnchors");
             stage = "autofill-controls";
             Bundle geometry = snapshot.getBundle("paymentGeometry");
@@ -727,7 +831,7 @@ final class PaymentSnapshots implements AutoCloseable {
                         .put("rows", snapshot.getString("autofillTree"));
             }
             if (snapshot.getBoolean("incomplete")) {
-                failure = "INCOMPLETE_CONTROLS";
+                failure = pending != null ? pending : "INVALID_CONTROLS";
                 if (lastWeChatAutofill == null) lastWeChatAutofill = new org.json.JSONObject();
                 lastWeChatAutofill.put("visitedNodes", snapshot.getInt("visitedNodes"))
                         .put("mappedKeys", snapshot.getInt("mappedKeys"))

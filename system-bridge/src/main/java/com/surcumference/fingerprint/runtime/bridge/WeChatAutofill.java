@@ -68,6 +68,7 @@ public final class WeChatAutofill {
                 return result;
             } catch (RejectedExecutionException busy) {
                 logUnavailable("busy", progress, started);
+                return RuntimeProtocol.capturePending("AUTOFILL_BUSY");
             } catch (CancellationException canceled) {
                 logUnavailable("canceled", progress, started);
             } catch (TimeoutException deadline) {
@@ -95,7 +96,7 @@ public final class WeChatAutofill {
             progress.step = "request";
             if (!request(token, data)) {
                 logUnavailable("rejected", progress, started);
-                return null;
+                return RuntimeProtocol.capturePending("AUTOFILL_REQUEST_REJECTED");
             }
             progress.step = "callback";
             Bundle extras = data.get();
@@ -206,7 +207,14 @@ public final class WeChatAutofill {
         }
         progress.step = "activity-after";
         if (!token.equals(windows.activityToken(target))) return null;
-        if (result.getBoolean("incomplete")) progress.step = "controls";
+        if (result.getBoolean("incomplete")) {
+            progress.step = "controls";
+            Log.i("FingerprintPay", "FP320-AUTOFILL-CONTROLS passwordFound=" + result.getBoolean("inputIdentified")
+                    + " passwordCandidates=" + summary.candidates.size()
+                    + " keyboardFound=" + result.getBoolean("keyboardIdentified")
+                    + " mappedKeys=" + result.getInt("mappedKeys") + " missingKeys=" + (10 - result.getInt("mappedKeys"))
+                    + " ambiguous=" + result.getBoolean("ambiguous"));
+        }
         return result;
     }
 
@@ -539,14 +547,18 @@ public final class WeChatAutofill {
         }
 
         Bundle incomplete() {
+            boolean passwordFound = selectPasswordCandidate() != null;
+            int keys = mappedKeys();
             Bundle details = new Bundle();
             details.putBoolean("incomplete", true);
             details.putInt("visitedNodes", visited);
-            details.putInt("mappedKeys", mappedKeys());
+            details.putInt("mappedKeys", keys);
             details.putBoolean("keyboardIdentified", keyboardId != null);
-            details.putBoolean("inputIdentified", inputId != null);
+            details.putBoolean("inputIdentified", passwordFound);
             details.putBoolean("inputLengthKnown", inputLength >= 0 && inputLength <= 6);
             details.putBoolean("ambiguous", ambiguous);
+            if (!ambiguous && (keyboardId == null || !passwordFound || keys < 10))
+                details.putString(RuntimeProtocol.CAPTURE_RETRY, "INCOMPLETE_CONTROLS");
             return details;
         }
 

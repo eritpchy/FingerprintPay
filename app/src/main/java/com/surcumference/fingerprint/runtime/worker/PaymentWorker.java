@@ -79,6 +79,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
                 windowChanged(target);
             }
             public void closed(IBinder window) {
+                snapshots.endCaptureSession(window);
                 Episode ended = episodes.remove(window);
                 if (ended != null && ended == active) windowChanged(null);
             }
@@ -105,7 +106,10 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
                 || active != null && !active.target.token.equals(target.token)) {
             watchTarget = null; sampling = false; handler.removeCallbacks(watch);
             invalidate(PaymentSessionEngine.Reason.WINDOW_CHANGED);
-            episodes.clear(); active = null;
+            for (java.util.Iterator<Episode> iterator = episodes.values().iterator(); iterator.hasNext();) {
+                if (!iterator.next().attempted) iterator.remove();
+            }
+            active = null;
         }
         if (!accepted || enrollment) {
             observedMethodList = null;
@@ -113,6 +117,16 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         }
         if (watchTarget != null) watchTarget = target;
         if (active != null && active.target.identity.equals(target.identity) && busy(active)) return;
+        Episode existing = episodes.get(target.token);
+        if (existing != null && existing.attempted && !existing.ended) {
+            if (active == existing && busy(existing)) invalidate(PaymentSessionEngine.Reason.WINDOW_CHANGED);
+            if (active == null) Log.i("FingerprintPay", "FP320-WINDOW-ATTEMPT_RETAINED app=" + target.identity.packageName);
+            active = existing;
+            watchTarget = target;
+            sampling = false;
+            scheduleWatch();
+            return;
+        }
         sampling = true; handler.removeCallbacks(watch);
         observation.windowChanged(target.identity);
     }
@@ -165,6 +179,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         if (!episode.ended && (probe.selecting || withdrawn && now - episode.missingSince >= 100)) {
             invalidate(PaymentSessionEngine.Reason.WINDOW_CHANGED);
             bridge.endEpisode(target);
+            snapshots.endCaptureSession(target.token);
             episode.ended = true;
         }
         if (episode.ended && !probe.selecting && probe.payment) {
@@ -227,6 +242,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         if (!selecting) observedMethodList = null;
         else if (active == null && !authenticationOwned && input == null && !target.identity.equals(observedMethodList)) {
             bridge.endEpisode(target);
+            snapshots.endCaptureSession(target.token);
             observedMethodList = target.identity;
         }
     }

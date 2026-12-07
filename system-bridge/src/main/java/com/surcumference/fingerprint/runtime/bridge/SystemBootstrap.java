@@ -971,7 +971,8 @@ public final class SystemBootstrap extends Binder {
             if (window != null && (activeBackend() != backend || !allowed().contains(window.packageName))) window = null;
             cancelStaleAutofill(window, targetRevision);
             try {
-                for (SystemWindowAccess.Window old : new ArrayList<>(observedWindows.values())) if (!windows.registered(old)) {
+                for (SystemWindowAccess.Window old : new ArrayList<>(observedWindows.values())) {
+                    if (!(window != null && window.resumedAfter(old)) && !windows.attemptEnded(old)) continue;
                     observedWindows.remove(old.token);
                     send(RuntimeProtocol.WINDOW_CLOSED, data -> data.writeStrongBinder(old.token));
                 }
