@@ -5,7 +5,6 @@ import android.os.ParcelFileDescriptor;
 import android.content.SharedPreferences;
 import androidx.annotation.Keep;
 import com.hjq.toast.Toaster;
-import com.surcumference.fingerprint.bean.PluginType;
 import com.surcumference.fingerprint.plugin.PluginApp;
 import com.surcumference.fingerprint.plugin.PluginFactory;
 import com.surcumference.fingerprint.storage.ConfigContract;
@@ -24,9 +23,7 @@ public final class ModernModule extends XposedModule implements FrameworkSetting
     @Override public void onPackageReady(PackageReadyParam param) {
         String pkg = param.getPackageName();
         if (!param.isFirstPackage() || !ConfigContract.PACKAGES.contains(pkg)) return;
-        String active = System.getProperty("fingerprintpay.active.backend");
-        if (active != null && !PluginType.Xposed.name().equals(active)) return;
-        PluginApp.setup(PluginType.Xposed);
+        if (!PluginApp.useXposed()) return;
         FrameworkSettings.reader = this;
         Task.onApplicationReady(() -> {
             Application app = ApplicationUtils.getApplication();

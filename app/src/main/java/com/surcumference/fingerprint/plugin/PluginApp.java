@@ -4,13 +4,28 @@ import com.surcumference.fingerprint.bean.PluginType;
 
 public class PluginApp {
 
+    private static final String ACTIVE_BACKEND = "fingerprintpay.active.backend";
     private static PluginType sPluginType = null;
 
+    public static boolean useXposed() {
+        if (trySetup(PluginType.Xposed)) return true;
+        android.util.Log.i("FingerprintPay", "Xposed skipped: native backend selected");
+        return false;
+    }
+
     public static void setup(PluginType pluginType) {
-        String active = System.getProperty("fingerprintpay.active.backend");
-        if (active != null && !active.equals(pluginType.name())) throw new IllegalStateException("Another FingerprintPay backend is active");
-        System.setProperty("fingerprintpay.active.backend", pluginType.name());
-        sPluginType = pluginType;
+        if (!trySetup(pluginType)) throw new IllegalStateException("Another FingerprintPay backend is active");
+    }
+
+    private static boolean trySetup(PluginType pluginType) {
+        java.util.Properties properties = System.getProperties();
+        synchronized (properties) {
+            String active = properties.getProperty(ACTIVE_BACKEND);
+            if (active != null && !active.equals(pluginType.name())) return false;
+            properties.setProperty(ACTIVE_BACKEND, pluginType.name());
+            sPluginType = pluginType;
+            return true;
+        }
     }
 
     public static void setup(String pluginTypeName) {

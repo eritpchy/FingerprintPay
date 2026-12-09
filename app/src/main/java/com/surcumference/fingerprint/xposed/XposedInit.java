@@ -48,9 +48,7 @@ public class XposedInit implements IXposedHookLoadPackage {
             initGeneric(lpparam);
             return;
         }
-        String active = System.getProperty("fingerprintpay.active.backend");
-        if (active != null && !"Xposed".equals(active)) return;
-        com.surcumference.fingerprint.plugin.PluginApp.setup(com.surcumference.fingerprint.bean.PluginType.Xposed);
+        if (!com.surcumference.fingerprint.plugin.PluginApp.useXposed()) return;
         initHost(lpparam);
         initGeneric(lpparam);
     }

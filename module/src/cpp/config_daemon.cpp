@@ -28,6 +28,7 @@ static const std::string root = "/data/adb/fingerprintpay";
 static const char* package_list = "/data/system/packages.list";
 #endif
 static const std::array<std::string, 5> packages = {"com.tencent.mm", "com.eg.android.AlipayGphone", "com.taobao.taobao", "com.tencent.mobileqq", "com.unionpay"};
+static const char* management_package = "com.surcumference.fingerprintpay";
 static const std::array<std::string, 6> options = {"scope", "switch_on1", "fingerprint_icon", "biometric_api", "hide_fingerprint_dialog", "volume_down_monitor_enabled"};
 static std::array<unsigned char, 32> public_key{}, private_key{};
 static bool global_key(const std::string& k) { return k == "license_agree" || k == "auto_update" || k == "skip_xposed" || k == "skip_zygisk"; }
@@ -116,7 +117,9 @@ static json handle(const json& req, uid_t uid) {
     std::string op = req.at("op"), pkg = req.at("package");
     int user = req.value("user", int(uid / 100000));
     if (std::find(packages.begin(), packages.end(), pkg) == packages.end() || user < 0 || user > 21474) throw std::runtime_error("Unknown application or user");
-    if (uid != 0 && (user != int(uid / 100000) || !belongs(uid, pkg))) throw std::runtime_error("Application access denied");
+    const bool management_scope = op == "managementScope";
+    if (uid != 0 && (user != int(uid / 100000) || !belongs(uid, management_scope ? management_package : pkg)))
+        throw std::runtime_error("Application access denied");
     if (op == "sensorProperties") {
         json properties = json::object();
         for (const char* name : {"persist.vendor.fingerprint.type", "ro.vendor.fingerprint.type",
@@ -157,6 +160,7 @@ static json handle(const json& req, uid_t uid) {
         std::string scopes = read_file(root + "/scope-defaults.json");
         if (!scopes.empty()) settings["scope"] = json::parse(scopes).value(pkg, true);
     }
+    if (management_scope) return {{"ok", true}, {"scope", settings.value("scope", false)}};
     if (settings.value("fingerprint_icon_auto", false)) {
         settings["fingerprint_icon"] = true;
         settings["fingerprint_icon_detected"] = false;
@@ -360,7 +364,8 @@ int main(int argc, char** argv) {
             timeval timeout{1, 500000}; setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)); setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
             ucred peer{}; socklen_t size = sizeof(peer); std::string data;
             bool trusted = !getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &size);
-            if (trusted && peer.uid) trusted = std::any_of(packages.begin(), packages.end(), [&](const std::string& pkg) { return belongs(peer.uid, pkg); });
+            if (trusted && peer.uid) trusted = belongs(peer.uid, management_package)
+                    || std::any_of(packages.begin(), packages.end(), [&](const std::string& pkg) { return belongs(peer.uid, pkg); });
             if (trusted && fp::frame(client, data, false)) {
                 try {
                     json request = json::parse(data);

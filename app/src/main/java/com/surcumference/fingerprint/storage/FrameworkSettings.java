@@ -65,6 +65,13 @@ public final class FrameworkSettings {
     }
     static synchronized void invalidate(Context c) throws IOException {
         if (service == null) {
+            try { awaitPreviouslyPublishedService(c); }
+            catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while connecting to framework settings", interrupted);
+            }
+        }
+        if (service == null) {
             if (publicationMarker(c).exists() && XposedActivation.frameworkVersion() == 0)
                 throw new IOException("Framework settings service disconnected");
             return;

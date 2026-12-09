@@ -10,6 +10,37 @@
 #include <unistd.h>
 
 struct AppStart { JavaVM* vm; std::string name; };
+
+static bool markZygisk(JNIEnv* env, const char* property) {
+    if (env->PushLocalFrame(8) != JNI_OK) {
+        env->ExceptionClear();
+        return false;
+    }
+    jclass system = env->FindClass("java/lang/System");
+    jmethodID setProperty = system ? env->GetStaticMethodID(system, "setProperty",
+            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") : nullptr;
+    if (setProperty) {
+        jstring key = env->NewStringUTF(property);
+        if (key) {
+            jstring backend = env->NewStringUTF(MAGISK_MODULE_TYPE_ZYGISK);
+            if (backend) env->CallStaticObjectMethod(system, setProperty, key, backend);
+        }
+    }
+    bool reserved = setProperty && !env->ExceptionCheck();
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->PopLocalFrame(nullptr);
+    return reserved;
+}
+
+static bool isManagementProcess(JNIEnv* env, jstring name) {
+    if (!name) return false;
+    const char* value = env->GetStringUTFChars(name, nullptr);
+    if (!value) { env->ExceptionClear(); return false; }
+    bool matches = std::string(value) == "com.surcumference.fingerprintpay";
+    env->ReleaseStringUTFChars(name, value);
+    return matches;
+}
+
 static void* startApp(void* value) {
     std::unique_ptr<AppStart> app(static_cast<AppStart*>(value));
     // argv0 changes after the fork callback and Zygisk's runtime cleanup return.
@@ -37,9 +68,19 @@ class ZygiskModule : public zygisk::ModuleBase {
 public:
     void onLoad(zygisk::Api* value, JNIEnv* jni) override { api = value; env = jni; }
     void preAppSpecialize(zygisk::AppSpecializeArgs* args) override {
+        if (isManagementProcess(env, args->nice_name)) {
+            markZygisk(env, "fingerprintpay.zygisk.available");
+            api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
         int fd = api->connectCompanion();
         fingerprintPre(env, &args->app_data_dir, &args->nice_name, args->uid, fd);
         if (fd >= 0) close(fd);
+        // Reserve the scoped child process before LSPosed dispatches package callbacks.
+        if (fingerprintEnabled() && !markZygisk(env, "fingerprintpay.active.backend")) {
+            LOGE("Zygisk backend reservation failed");
+            fingerprintDisable();
+        }
         if (!fingerprintEnabled()) api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
     }
     void postAppSpecialize(const zygisk::AppSpecializeArgs* args) override {

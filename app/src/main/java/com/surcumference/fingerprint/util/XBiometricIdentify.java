@@ -1,6 +1,8 @@
 package com.surcumference.fingerprint.util;
 
 import android.content.Context;
+import android.hardware.biometrics.BiometricPrompt;
+import android.os.RemoteException;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -17,7 +19,8 @@ import javax.crypto.Cipher;
 public class XBiometricIdentify<T extends XBiometricIdentify>{
 
     private final Context context;
-    private final FingerprintIdentify fingerprintIdentify;
+    private final java.util.concurrent.Callable<FingerprintIdentify> fingerprintFactory;
+    private FingerprintIdentify fingerprintIdentify;
 
     private IMockCurrentUser mockCurrentUserCallback;
     public boolean fingerprintScanStateReady = false;
@@ -35,17 +38,12 @@ public class XBiometricIdentify<T extends XBiometricIdentify>{
     private FingerprintPromptPolicy promptPolicy;
 
     public XBiometricIdentify(Context context) {
-        this(context, new FingerprintIdentify(context));
+        this(context, () -> new FingerprintIdentify(context));
     }
 
-    XBiometricIdentify(Context context, FingerprintIdentify fingerprintIdentify) {
+    XBiometricIdentify(Context context, java.util.concurrent.Callable<FingerprintIdentify> fingerprintFactory) {
         this.context = context;
-
-        this.fingerprintIdentify = fingerprintIdentify;
-        fingerprintIdentify.setMaxAvailableTimes(8);
-        fingerprintIdentify.setSupportAndroidL(true);
-        fingerprintIdentify.setUseBiometricApi(false);
-        fingerprintIdentify.setExceptionListener(exception -> L.e("XBiometricIdentify", exception));
+        this.fingerprintFactory = fingerprintFactory;
     }
 
     public T withMockCurrentUserCallback(IMockCurrentUser mockCurrentUserCallback) {
@@ -58,7 +56,6 @@ public class XBiometricIdentify<T extends XBiometricIdentify>{
         authenticationOnly = false; softwareAction = null;
         cipherFactory = factory;
         cipherAction = action;
-        fingerprintIdentify.setCipherMode(mode, null);
         return (T) this;
     }
 
@@ -76,19 +73,17 @@ public class XBiometricIdentify<T extends XBiometricIdentify>{
 
     public T withUseBiometricApi(boolean on) {
         useBiometricApi = on;
-        fingerprintIdentify.setUseBiometricApi(on);
         return (T)this;
     }
 
     public T startIdentify(IdentifyListener identifyListener) {
-        return startIdentify(identifyListener, false);
+        XBiometricIdentifyManager.INSTANCE.cancelFingerprintIdentify();
+        remainingAttempts = 8;
+        return startAttempt(identifyListener, useBiometricApi);
     }
 
-    private T startIdentify(IdentifyListener identifyListener, boolean resuming) {
-        if (!resuming) remainingAttempts = 8;
-        fingerprintIdentify.setMaxAvailableTimes(remainingAttempts);
+    private T startAttempt(IdentifyListener identifyListener, boolean preferSystemPrompt) {
         XBiometricIdentifyManager manager = XBiometricIdentifyManager.INSTANCE;
-        manager.cancelFingerprintIdentify();
         final long generation = ++identifyGeneration;
         identifyFinished = false;
         manager.set(this);
@@ -99,8 +94,14 @@ public class XBiometricIdentify<T extends XBiometricIdentify>{
                 throw new IllegalStateException("Cipher mode is not configured");
             }
             callMockCurrentUserCallback(true);
-            fingerprintIdentify.init();
-            if (!fingerprintIdentify.isFingerprintEnable()) {
+            FingerprintIdentify fingerprint = fingerprintFactory.call();
+            fingerprintIdentify = fingerprint;
+            fingerprint.setMaxAvailableTimes(remainingAttempts);
+            fingerprint.setSupportAndroidL(true);
+            fingerprint.setUseBiometricApi(preferSystemPrompt);
+            fingerprint.setExceptionListener(exception -> L.e("XBiometricIdentify", exception));
+            fingerprint.init();
+            if (!fingerprint.isFingerprintEnable()) {
                 NotifyEnum notification = Constant.PACKAGE_NAME_QQ.equals(context.getPackageName())
                         && !PermissionUtils.hasFingerprintPermission(context)
                         ? NotifyEnum.OnQQVersionTooLow : NotifyEnum.OnBiometricNotEnable;
@@ -121,20 +122,21 @@ public class XBiometricIdentify<T extends XBiometricIdentify>{
             }
             final Cipher expectedCipher = preparedCipher;
             final boolean softwareOnly = authenticationOnly;
+            final boolean systemPrompt = fingerprint.isUsingBiometricApi();
             // The fingerprint library uses decrypt-without-IV for authentication without a CryptoObject.
-            fingerprintIdentify.setCipherMode(softwareOnly ? Cipher.DECRYPT_MODE : cipherMode, null);
-            fingerprintIdentify.setCipher(expectedCipher);
+            fingerprint.setCipherMode(softwareOnly ? Cipher.DECRYPT_MODE : cipherMode, null);
+            fingerprint.setCipher(expectedCipher);
             fingerprintScanStateReady = true;
             identifyListener.onInited(this);
             if (!isActive(generation)) {
                 return (T) this;
             }
             identifyStage = "authentication";
-            promptPolicy = FingerprintPromptPolicy.acquire(context, useBiometricApi);
-            android.util.Log.i("FingerprintPay", "Fingerprint mode=" + (useBiometricApi ? "system" : "custom")
+            promptPolicy = FingerprintPromptPolicy.acquire(context, systemPrompt);
+            android.util.Log.i("FingerprintPay", "Fingerprint mode=" + (systemPrompt ? "system" : "custom")
                     + " host=" + context.getPackageName() + " override=" + (promptPolicy != null)
                     + " generation=" + generation);
-            fingerprintIdentify.startIdentify(new BaseFingerprint.IdentifyListener() {
+            BaseFingerprint.IdentifyListener callback = new BaseFingerprint.IdentifyListener() {
                 @Override
                 public void onSucceed(@Nullable Cipher cipher) {
                     if (!isActive(generation)) {
@@ -187,14 +189,17 @@ public class XBiometricIdentify<T extends XBiometricIdentify>{
                 @Override
                 public void onFailed(FingerprintIdentifyFailInfo failInfo) {
                     if (!isActive(generation)) return;
+                    if (systemPrompt && canUseFingerprintManager(failInfo)) {
+                        android.util.Log.w("FingerprintPay", "Retrying with FingerprintManager after BiometricPrompt failure: code="
+                                + failInfo.errorCode + " exception=" + (failInfo.throwable == null
+                                ? "none" : failInfo.throwable.getClass().getName()));
+                        retryAuthentication(identifyListener, false);
+                        return;
+                    }
                     if (!softwareOnly && softwareAction != null && cipherMode == Cipher.ENCRYPT_MODE
                             && !failInfo.isCancel() && !failInfo.deviceLocked && isCryptoFailure(failInfo.throwable)) {
-                        ++identifyGeneration;
-                        fingerprintIdentify.cancelIdentify();
-                        releasePromptPolicy();
-                        manager.clear(XBiometricIdentify.this);
                         authenticationOnly = true;
-                        startIdentify(identifyListener, true);
+                        retryAuthentication(identifyListener, systemPrompt);
                         return;
                     }
                     fail(generation, identifyListener, failInfo,
@@ -208,7 +213,12 @@ public class XBiometricIdentify<T extends XBiometricIdentify>{
                     fail(generation, identifyListener, new FingerprintIdentifyFailInfo(true),
                             NotifyEnum.OnBiometricLocked);
                 }
-            });
+            };
+            try {
+                fingerprint.startIdentify(callback);
+            } catch (UnsupportedOperationException | LinkageError unavailable) {
+                callback.onFailed(new FingerprintIdentifyFailInfo(false, unavailable));
+            }
         } catch (Exception e) {
             L.e("Unable to start biometric authentication", e);
             fail(generation, identifyListener, new FingerprintIdentifyFailInfo(false, e), null);
@@ -217,6 +227,31 @@ public class XBiometricIdentify<T extends XBiometricIdentify>{
     }
 
     public interface CipherAction { String run(Cipher authorized) throws Exception; }
+
+    private void retryAuthentication(IdentifyListener listener, boolean systemPrompt) {
+        ++identifyGeneration;
+        fingerprintScanStateReady = false;
+        try {
+            fingerprintIdentify.cancelIdentify();
+        } finally {
+            releasePromptPolicy();
+        }
+        startAttempt(listener, systemPrompt);
+    }
+
+    private static boolean canUseFingerprintManager(FingerprintIdentifyFailInfo failure) {
+        if (failure.isCancel() || failure.deviceLocked) return false;
+        switch (failure.errorCode) {
+            case BiometricPrompt.BIOMETRIC_ERROR_HW_UNAVAILABLE:
+            case BiometricPrompt.BIOMETRIC_ERROR_UNABLE_TO_PROCESS:
+            case BiometricPrompt.BIOMETRIC_ERROR_NO_BIOMETRICS:
+            case BiometricPrompt.BIOMETRIC_ERROR_HW_NOT_PRESENT:
+                return true;
+            default:
+                return failure.throwable instanceof UnsupportedOperationException
+                        || failure.throwable instanceof LinkageError || failure.throwable instanceof RemoteException;
+        }
+    }
 
     private static boolean isCryptoFailure(Throwable error) {
         for (int depth = 0; error != null && depth < 8; depth++, error = error.getCause()) {
@@ -265,7 +300,7 @@ public class XBiometricIdentify<T extends XBiometricIdentify>{
         fingerprintScanStateReady = false;
         XBiometricIdentifyManager.INSTANCE.clear(this);
         try {
-            fingerprintIdentify.cancelIdentify();
+            if (fingerprintIdentify != null) fingerprintIdentify.cancelIdentify();
         } finally {
             releasePromptPolicy();
             callMockCurrentUserCallback(false);
@@ -279,7 +314,7 @@ public class XBiometricIdentify<T extends XBiometricIdentify>{
     }
 
     public boolean isUsingBiometricApi() {
-        return fingerprintIdentify.isUsingBiometricApi();
+        return fingerprintIdentify != null && fingerprintIdentify.isUsingBiometricApi();
     }
 
     private void callMockCurrentUserCallback(boolean mock) {

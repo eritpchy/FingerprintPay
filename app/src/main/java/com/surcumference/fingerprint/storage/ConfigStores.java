@@ -97,6 +97,17 @@ public final class ConfigStores {
         return "read".equals(op) || "sensorProperties".equals(op) || "credential".equals(op) || "claimPassword".equals(op)
                 || "passwordStatus".equals(op) || "pendingDonation".equals(op) || "donationStatus".equals(op);
     }
+    public static boolean zygiskTakesPriority(String pkg) {
+        if (!"Zygisk".equals(System.getProperty("fingerprintpay.zygisk.available"))) return false;
+        try {
+            JSONObject request = new JSONObject().put("op", "managementScope").put("package", pkg)
+                    .put("user", android.os.Process.myUid() / 100000);
+            return socketRequest(request).getBoolean("scope");
+        } catch (Exception unavailable) {
+            return false;
+        }
+    }
+
     private static final class ProviderUnavailable extends Exception {}
     private static final class RequestRejected extends IllegalStateException {
         RequestRejected(String message) { super(message); }

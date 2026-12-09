@@ -190,7 +190,7 @@ public class ConfigActivity extends Activity {
                 intent.setClassName(entry.packageName, entry.name);
                 intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
                 Toast.makeText(ConfigActivity.this,
-                        "请在打开的应用中验证指纹；未弹出请返回设置重试，并检查模块作用域", Toast.LENGTH_LONG).show();
+                        "请在打开的应用中验证指纹。同时启用 Zygisk 模块时，请在模块 WebUI 录入。", Toast.LENGTH_LONG).show();
                 startActivity(intent);
                 return "{\"ok\":true}";
             } catch (Exception error) {
@@ -203,6 +203,10 @@ public class ConfigActivity extends Activity {
                 if (raw.length() > 65536) throw new IllegalArgumentException("Request too large");
                 JSONObject request = new JSONObject(raw);
                 if ("reveal".equals(request.optString("op"))) throw new SecurityException("Passwords are write-only");
+                if ("password".equals(request.optString("op")) && !request.optString("password").isEmpty()
+                        && ConfigStores.zygiskTakesPriority(request.getString("package"))) {
+                    throw new IllegalStateException("此应用正在使用 Zygisk，请在指纹支付模块的 WebUI 录入密码。");
+                }
                 return ConfigStores.forContext(ConfigActivity.this).request(request).toString();
             } catch (Exception error) {
                 try { return new JSONObject().put("ok", false).put("error", error.getMessage()).toString(); }

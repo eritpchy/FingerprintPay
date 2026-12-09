@@ -16,17 +16,20 @@ final class FingerprintPromptPolicy {
         this.packageName = packageName;
     }
 
-    static FingerprintPromptPolicy acquire(Context context, boolean systemPrompt) throws Exception {
-        String packageName = context.getPackageName();
-        FingerprintPromptPolicy policy = configure(context.getSystemService("fingerprint"), packageName, systemPrompt);
-        if (policy != null) return policy;
+    static FingerprintPromptPolicy acquire(Context context, boolean systemPrompt) {
         try {
+            String packageName = context.getPackageName();
+            FingerprintPromptPolicy policy = configure(context.getSystemService("fingerprint"), packageName, systemPrompt);
+            if (policy != null) return policy;
             Class<?> type = Class.forName("android.hardware.fingerprint.OplusFingerprintManager", false, Context.class.getClassLoader());
             Object manager = type.getConstructor(Context.class).newInstance(context);
             policy = new FingerprintPromptPolicy(manager, vendorSetter(type), packageName);
             policy.set(!systemPrompt);
             return policy;
         } catch (ClassNotFoundException unavailable) {
+            return null;
+        } catch (Exception | LinkageError failure) {
+            android.util.Log.w("FingerprintPay", "Using default fingerprint prompt: " + failure.getClass().getName());
             return null;
         }
     }
