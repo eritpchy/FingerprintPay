@@ -39,6 +39,9 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
     private long authorizationAt, preparationMillis, authorizationMillis, captureMillis, dispatchMillis, firstKeyMillis;
     private String authorizationStage = "idle";
     private String lastWindowOutcome;
+    private WindowIdentity lastPreAuthLogWindow;
+    private String lastPreAuthLogSignature;
+    private long lastPreAuthLogAt;
     private WindowIdentity matchedWindow;
     private WindowIdentity observedMethodList;
     private PaymentSnapshot pendingAnchor;
@@ -101,6 +104,8 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             lastWindowOutcome = detail;
             Log.i("FingerprintPay", detail);
         }
+        if (target != null) logPreAuth(target.identity, "WINDOW", "activity=" + target.activity
+                + " supported=" + accepted + " enrolling=" + enrollment);
         if (target == null || active == null || !active.target.identity.sameWindow(target.identity)) cancelNotice();
         if (!accepted || enrollment
                 || active != null && !active.target.token.equals(target.token)) {
@@ -233,7 +238,16 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         android.content.pm.PackageInfo info = context.getPackageManager().getPackageInfo(window.packageName, 0);
         long version = android.os.Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
         captures++;
-        PaymentSnapshot snapshot = snapshots.read(target, version, credentialVersion, confirming);
+        PaymentSnapshot snapshot;
+        try {
+            snapshot = snapshots.read(target, version, credentialVersion, confirming);
+        } catch (Exception failure) {
+            logPreAuth(window, "CAPTURE_EXCEPTION", "confirming=" + confirming + " type="
+                    + failure.getClass().getSimpleName() + " " + snapshotFailureDetail());
+            throw failure;
+        }
+        logPreAuth(window, snapshot == null ? "CAPTURE_EMPTY" : "CAPTURE_READY", "confirming=" + confirming
+                + " " + (snapshot == null ? snapshotFailureDetail() : snapshotDetail(snapshot)));
         if (!confirming) observePaymentMethodList(target, snapshots.capturedPaymentMethodList());
         return snapshot;
     }
@@ -257,35 +271,49 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
 
     @Override public boolean observed(WindowIdentity window, PaymentSnapshot snapshot) {
         WorkerBridge.Target target = bridge.target();
-        if (target == null || !target.identity.equals(window) || enrollment) return false;
+        if (target == null || !target.identity.equals(window) || enrollment) {
+            logPreAuth(window, enrollment ? "ENROLLING" : target == null ? "NO_TARGET" : "WINDOW_CHANGED", "snapshot=discarded");
+            return false;
+        }
         Episode episode = episodes.get(target.token);
         if (episode != null && !episode.attempted && !episode.noticeShown && !episode.target.identity.equals(target.identity)) {
             episodes.remove(target.token); episode = null;
         }
         if (snapshot == null) {
             pendingAnchor = null;
+            logPreAuth(window, "SNAPSHOT_MISSING", snapshotFailureDetail());
             if (episode == null) {
                 if (!window.equals(observedMethodList)) return true;
                 watchTarget = target;
             }
             sampling = false; scheduleWatch(); return false;
         }
-        if ((episode == null || !episode.attempted) && SystemClock.elapsedRealtime() - snapshot.capturedAt > PaymentSessionEngine.MAX_SNAPSHOT_AGE_MS)
+        if ((episode == null || !episode.attempted) && SystemClock.elapsedRealtime() - snapshot.capturedAt > PaymentSessionEngine.MAX_SNAPSHOT_AGE_MS) {
+            logPreAuth(window, "SNAPSHOT_STALE", "ageMs=" + (SystemClock.elapsedRealtime() - snapshot.capturedAt));
             return true;
+        }
         boolean flybird = android13FlybirdKeypad(snapshot);
         if ((episode == null || !episode.attempted) && snapshot.credentialVersion > 0
                 && (flybird || PaymentResourceAnchors.preferForTarget(target) && snapshots.usesDirectAnchors(window))) {
             if (pendingAnchor == null || !pendingAnchor.stableWith(snapshot)) {
+                String anchorReason = pendingAnchor == null ? "first-snapshot" : "layout-changed";
                 if (flybird && pendingAnchor != null && pendingAnchor.samePage(snapshot))
                     logSnapshotDifference("FP320-CAP-PREAUTH", "geometry-changed", pendingAnchor, snapshot);
                 pendingAnchor = snapshot;
+                logPreAuth(window, "ANCHOR_WAIT", snapshotDetail(snapshot) + " reason=" + anchorReason);
                 return true;
             }
-            if (snapshot.capturedAt - pendingAnchor.capturedAt < PaymentSessionEngine.SAMPLE_INTERVAL_MS) return true;
+            if (snapshot.capturedAt - pendingAnchor.capturedAt < PaymentSessionEngine.SAMPLE_INTERVAL_MS) {
+                logPreAuth(window, "ANCHOR_WAIT", snapshotDetail(snapshot) + " reason=sample-interval");
+                return true;
+            }
         }
         pendingAnchor = null;
         if (episode == null) {
-            if (episodes.size() >= 16) return false;
+            if (episodes.size() >= 16) {
+                logPreAuth(window, "EPISODE_LIMIT", "activeEpisodes=" + episodes.size());
+                return false;
+            }
             episode = new Episode(target); episodes.put(target.token, episode);
         }
         active = episode; episode.snapshot = snapshot;
@@ -293,9 +321,12 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         watchTarget = target;
         if (snapshot.credentialVersion > 0 && !bridge.inputAvailable()) {
             Log.w("FingerprintPay", "FP320-INPUT-UNAVAILABLE app=" + target.identity.packageName);
+            logPreAuth(window, "INPUT_UNAVAILABLE", snapshotDetail(snapshot));
             sampling = false; scheduleWatch(); return false;
         }
         PaymentSessionEngine.Authentication authentication = episode.engine.observe(snapshot, SystemClock.elapsedRealtime());
+        logPreAuth(window, authentication == null ? "ENGINE_WAIT" : "AUTH_READY", snapshotDetail(snapshot)
+                + " engineState=" + episode.engine.state() + " engineReason=" + episode.engine.reason());
         if (episode.engine.state() == PaymentSessionEngine.State.CREDENTIAL_REQUIRED && !episode.noticeShown) {
             snapshots.confirmPresentation();
             Episode missing = episode;
@@ -312,6 +343,35 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         sampling = false;
         scheduleWatch();
         return false;
+    }
+
+    private String snapshotFailureDetail() {
+        try {
+            JSONObject status = snapshots.status();
+            return "captureStage=" + status.optString("stage", "unknown")
+                    + " captureReason=" + status.optString("failure", "unknown")
+                    + " mappedKeys=" + status.optInt("keys", 0)
+                    + " inputState=" + status.optString("input", "UNKNOWN");
+        } catch (org.json.JSONException unavailable) {
+            return "captureStage=unknown captureReason=STATUS_UNAVAILABLE";
+        }
+    }
+
+    private static String snapshotDetail(PaymentSnapshot snapshot) {
+        return "mappedKeys=" + snapshot.keys.size() + " inputIdentified=" + snapshot.inputIdentified
+                + " inputState=" + snapshot.input + " lengthKnown=" + (snapshot.inputLength >= 0);
+    }
+
+    private void logPreAuth(WindowIdentity window, String outcome, String detail) {
+        if (window == null || !"com.tencent.mm".equals(window.packageName)) return;
+        String signature = outcome + " " + detail;
+        long now = SystemClock.elapsedRealtime();
+        if (window.equals(lastPreAuthLogWindow) && signature.equals(lastPreAuthLogSignature)
+                && now - lastPreAuthLogAt < 2000) return;
+        lastPreAuthLogWindow = window;
+        lastPreAuthLogSignature = signature;
+        lastPreAuthLogAt = now;
+        Log.i("FingerprintPay", "FP320-PREAUTH app=com.tencent.mm outcome=" + outcome + " " + detail);
     }
 
 
