@@ -1,5 +1,6 @@
 package com.surcumference.fingerprint.runtime.storage;
 
+import com.surcumference.fingerprint.storage.ConfigContract;
 import java.util.Arrays;
 import org.json.JSONObject;
 
@@ -34,9 +35,9 @@ public final class RuntimeConfigEndpoint {
         if (request.toString().length() > 65536 || request.getInt("user") != owner.userId)
             throw new SecurityException("Wrong enrollment user or request size");
         String operation = request.getString("op"), application = request.getString("package");
-        JSONObject current = settings.read(application);
+        if (!ConfigContract.PACKAGES.contains(application)) throw new SecurityException("Unsupported settings target");
         switch (operation) {
-            case "read": return current;
+            case "read": return settings.read(application);
             case "runtimeStatus":
                 JSONObject runtime = status.read();
                 runtime.put("normalPrompt", true);
@@ -50,7 +51,7 @@ public final class RuntimeConfigEndpoint {
                 }
                 runtime.put("scope", scope.put("required", required)).put("target", new JSONObject()
                         .put("package", application).put("user", owner.userId)
-                        .put("scope", current.getJSONObject("settings").getBoolean("scope")));
+                        .put("scope", settings.inScope(application)));
                 return new JSONObject().put("ok", true).put("runtime", runtime);
             case "patch":
                 JSONObject result = settings.patch(application, request.getLong("revision"), request.getJSONObject("values"));
@@ -62,6 +63,7 @@ public final class RuntimeConfigEndpoint {
             case "passwordStatus":
                 return new JSONObject().put("ok", true).put("pending", enrollment.status(application, request.getString("id")));
             case "password":
+                JSONObject current = settings.read(application);
                 settings.checkRevision(request.getLong("revision"));
                 long version = request.getLong("credentialVersion");
                 java.util.Map<String, Long> targets = request.has("targets") ? EnrollmentTargets.parse(request.getJSONArray("targets")) : null;

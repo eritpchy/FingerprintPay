@@ -51,13 +51,20 @@ public final class RuntimeWorker implements AutoCloseable {
                 new EnrollmentSession.Queue() {
                     @Override public boolean post(Runnable work, long delay) { return handler.postDelayed(work, delay); }
                     @Override public void remove(Runnable work) { handler.removeCallbacks(work); }
-                }, () -> handler.post(() -> {
-                    try { payment.configurationChanged(); payment.enrolling(false);
-                        if (backend == WindowIdentity.Backend.Xposed) com.surcumference.fingerprint.storage.FrameworkSettings.publish(settings); }
-                    catch (Exception failure) { payment.invalidate(com.surcumference.fingerprint.runtime.core.PaymentSessionEngine.Reason.CREDENTIAL_CHANGED); }
-                }));
+                }, () -> handler.post(() -> enrollmentCompleted(backend)));
         endpoint = new RuntimeConfigEndpoint(owner, settings, credentials, enrollment, envelopes, () -> bridge.status().put("payment", payment.status()));
         handler.post(() -> { try { payment.configurationChanged(); } catch (Exception failure) { payment.invalidate(com.surcumference.fingerprint.runtime.core.PaymentSessionEngine.Reason.INVALID_SNAPSHOT); } });
+    }
+
+    private void enrollmentCompleted(WindowIdentity.Backend backend) {
+        try {
+            payment.configurationChanged();
+            if (backend == WindowIdentity.Backend.Xposed) com.surcumference.fingerprint.storage.FrameworkSettings.publish(settings);
+        } catch (Exception failure) {
+            payment.invalidate(com.surcumference.fingerprint.runtime.core.PaymentSessionEngine.Reason.CREDENTIAL_CHANGED);
+        } finally {
+            if (!enrollment.isActive()) payment.enrolling(false);
+        }
     }
 
     public JSONObject request(JSONObject request, boolean root) throws Exception {

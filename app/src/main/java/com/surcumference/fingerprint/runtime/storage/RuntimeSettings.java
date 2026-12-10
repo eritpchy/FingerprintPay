@@ -1,6 +1,7 @@
 package com.surcumference.fingerprint.runtime.storage;
 
 import android.util.AtomicFile;
+import android.util.Log;
 import com.surcumference.fingerprint.storage.ConfigContract;
 import com.surcumference.fingerprint.storage.LegacySkippedVersion;
 import java.io.File;
@@ -54,37 +55,73 @@ public final class RuntimeSettings {
 
     public synchronized JSONObject read(String pkg) throws Exception {
         validatePackage(pkg);
-        JSONObject settings = document.getJSONObject("apps").optJSONObject(pkg);
-        settings = settings == null ? ConfigContract.defaults() : new JSONObject(settings.toString());
-        if (context != null) com.surcumference.fingerprint.sensor.SensorLocation.applyDefault(context, settings);
         JSONObject credential = credentials.read(pkg);
-        boolean present = credential != null && !credential.optBoolean("deleted");
-        settings.put("hasPassword", present).put("credentialVersion", credential == null ? 0 : credential.getLong("version"));
-        if (credential != null) settings.put("requiresReentry", false);
-        if (!present) settings.put("switch_on1", false);
+        JSONObject settings = appSettings(pkg, credential);
         return new JSONObject().put("ok", true).put("revision", document.getLong("revision"))
                 .put("passwordProtection", ConfigContract.TEE_FORMAT).put("settings", settings)
                 .put("globals", new JSONObject(document.getJSONObject("globals").toString()))
                 .put("applications", ConfigContract.applications()).put("runtimeEnrollment", true).put("runtimeSharedEnrollment", true)
-                .put("protection", present ? credential.getString("protection") : "NONE");
+                .put("protection", settings.getBoolean("hasPassword") ? credential.getString("protection") : "NONE");
     }
 
     public synchronized JSONObject frameworkSnapshot() throws Exception {
         JSONObject copy = new JSONObject(document.toString());
         JSONObject apps = copy.getJSONObject("apps");
+        boolean licensed = copy.getJSONObject("globals").optBoolean("license_agree");
         for (String pkg : ConfigContract.PACKAGES) {
-            JSONObject state = read(pkg).getJSONObject("settings");
-            if (state.optBoolean("scope") && state.optBoolean("switch_on1") && state.optBoolean("hasPassword")
-                    && document.getJSONObject("globals").optBoolean("license_agree"))
-                state.put("credential", credentials.read(pkg));
-            apps.put(pkg, state);
+            try {
+                JSONObject credential = credentials.read(pkg);
+                JSONObject state = appSettings(pkg, credential);
+                if (licensed && state.optBoolean("scope") && state.optBoolean("switch_on1") && state.optBoolean("hasPassword"))
+                    state.put("credential", credential);
+                apps.put(pkg, state);
+            } catch (Exception failure) {
+                apps.remove(pkg);
+                reportUnavailable(pkg, failure);
+            }
         }
         return copy;
     }
 
+    public synchronized int enabledPaymentMask() throws Exception {
+        if (!document.getJSONObject("globals").optBoolean("license_agree")) return 0;
+        int mask = 0;
+        for (int i = 0; i < ConfigContract.PACKAGES.size(); i++) {
+            String pkg = ConfigContract.PACKAGES.get(i);
+            try {
+                if (!inScope(pkg)) continue;
+                JSONObject state = appSettings(pkg, credentials.read(pkg));
+                if (!state.optBoolean("hasPassword") || state.optBoolean("switch_on1")) mask |= 1 << i;
+            } catch (Exception failure) {
+                reportUnavailable(pkg, failure);
+            }
+        }
+        return mask;
+    }
+
+    public synchronized boolean inScope(String pkg) throws Exception {
+        validatePackage(pkg);
+        JSONObject settings = document.getJSONObject("apps").optJSONObject(pkg);
+        return (settings == null ? ConfigContract.defaults() : settings).optBoolean("scope");
+    }
+
     public synchronized boolean enabled(String pkg) throws Exception {
-        JSONObject state = read(pkg);
-        return state.getJSONObject("settings").optBoolean("scope") && state.getJSONObject("globals").optBoolean("license_agree");
+        return inScope(pkg) && document.getJSONObject("globals").optBoolean("license_agree");
+    }
+
+    private JSONObject appSettings(String pkg, JSONObject credential) throws Exception {
+        JSONObject settings = document.getJSONObject("apps").optJSONObject(pkg);
+        settings = settings == null ? ConfigContract.defaults() : new JSONObject(settings.toString());
+        if (context != null) com.surcumference.fingerprint.sensor.SensorLocation.applyDefault(context, settings);
+        boolean present = credential != null && !credential.optBoolean("deleted");
+        settings.put("hasPassword", present).put("credentialVersion", credential == null ? 0 : credential.getLong("version"));
+        if (credential != null) settings.put("requiresReentry", false);
+        if (!present) settings.put("switch_on1", false);
+        return settings;
+    }
+
+    private static void reportUnavailable(String pkg, Exception failure) {
+        Log.w("FingerprintPay", "Payment settings unavailable for " + pkg + ": " + failure.getClass().getSimpleName());
     }
 
     public synchronized void checkRevision(long expected) throws Exception {

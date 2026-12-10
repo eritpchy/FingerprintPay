@@ -12,6 +12,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 
 public final class FrameworkSettings {
+    private static final String LEGACY_REVISION = "settings-revision";
     private static volatile XposedService service;
 
     public static void listen(Context app) {
@@ -19,14 +20,13 @@ public final class FrameworkSettings {
             @Override public void onServiceBind(XposedService connected) {
                 service = connected;
                 Task.onBackground(() -> {
+                    revokeLegacyRevision(connected, LEGACY_REVISION);
+                    for (String pkg : ConfigContract.PACKAGES) {
+                        revokeLegacyRevision(connected, LEGACY_REVISION + "." + pkg);
+                        try { connected.deleteRemotePreferences("settings." + pkg); }
+                        catch (RuntimeException failure) { Log.w("FingerprintPay", "Legacy settings cleanup failed for " + pkg, failure); }
+                    }
                     try {
-                        // Revoke snapshots previously published for in-app module entry points.
-                        try (DataOutputStream out = new DataOutputStream(new ParcelFileDescriptor.AutoCloseOutputStream(
-                                connected.openRemoteFile("settings-revision")))) {
-                            out.writeLong(-1);
-                        }
-                        for (String pkg : ConfigContract.PACKAGES)
-                            connected.deleteRemotePreferences("settings." + pkg);
                         RuntimeWorker.apk(app).syncFrameworkSettings();
                     } catch (Exception failure) { Log.w("FingerprintPay", "Framework configuration sync failed", failure); }
                 });
@@ -36,6 +36,13 @@ public final class FrameworkSettings {
             }
         });
     }
+
+    private static void revokeLegacyRevision(XposedService connected, String name) {
+        try (DataOutputStream out = new DataOutputStream(new ParcelFileDescriptor.AutoCloseOutputStream(connected.openRemoteFile(name)))) {
+            out.writeLong(-1);
+        } catch (IOException | RuntimeException failure) { Log.w("FingerprintPay", "Legacy settings revocation failed for " + name, failure); }
+    }
+
     public static void publish(RuntimeSettings settings) {
         XposedService connected = service;
         if (connected == null) return;

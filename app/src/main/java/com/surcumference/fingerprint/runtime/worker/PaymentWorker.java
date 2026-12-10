@@ -198,14 +198,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
     void configurationChanged() throws Exception {
         watchTarget = null; sampling = false; handler.removeCallbacks(watch);
         invalidate(PaymentSessionEngine.Reason.CREDENTIAL_CHANGED);
-        int mask = 0;
-        for (int i = 0; i < ConfigContract.PACKAGES.size(); i++) {
-            JSONObject state = settings.read(ConfigContract.PACKAGES.get(i));
-            JSONObject app = state.getJSONObject("settings");
-            if (state.getJSONObject("globals").optBoolean("license_agree") && app.optBoolean("scope")
-                    && (!app.optBoolean("hasPassword") || app.optBoolean("switch_on1"))) mask |= 1 << i;
-        }
-        bridge.enabled(mask);
+        bridge.enabled(settings.enabledPaymentMask());
     }
     void enrolling(boolean value) {
         enrollment = value;
