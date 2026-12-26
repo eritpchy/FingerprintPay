@@ -33,7 +33,7 @@ final class PaymentSnapshots implements AutoCloseable {
     private static final CaptureProvider CACHED = new CachedCapture();
     private static final CaptureProvider[] PROVIDERS = {CACHED, NATIVE, AUTOFILL, ACCESSIBILITY};
     private static final PaymentPresentation NO_CONTROLS = new PaymentPresentation(Collections.emptySet());
-    private static final long CAPTURE_RETRY_INTERVAL_MS = 200;
+    static final long CAPTURE_RETRY_INTERVAL_MS = 200;
     private final Map<IBinder, EnumMap<CapturePath, CaptureRetries>> captureRetries = new HashMap<>();
     private final WindowCapture capture;
     private final WorkerBridge bridge;
@@ -292,6 +292,11 @@ final class PaymentSnapshots implements AutoCloseable {
 
     boolean usesDirectAnchors(WindowIdentity window) {
         return window.equals(parallelWindow) && parallelPath == CACHED;
+    }
+
+    boolean waitForQqKeyboard(WindowIdentity window) {
+        return "com.tencent.mobileqq".equals(window.packageName)
+                && window.equals(parallelWindow) && parallelPath == ACCESSIBILITY;
     }
 
     private PaymentSnapshot readNative(WorkerBridge.Target target, long appVersion, long credentialVersion,

@@ -465,7 +465,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
                     + " matchToRequestMs=" + (authentication.window.sameWindow(matchedWindow) ? requestedAt - matchedAt : -1)
                     + " firstSnapshotToRequestMs=" + (requestedAt - episode.firstSnapshotAt));
             bridge.authenticate(episode.cipher, protection, "验证支付密码", presentation, new EnrollmentSession.Authentication.Callback() {
-                public void success(Cipher cipher) { authenticationOwned = false; authorized(episode, authentication, cipher); }
+                public void success(Cipher cipher) { authenticationOwned = false; authorized(episode, authentication, cipher, 0); }
                 public void failed() { authenticationOwned = false; if (active == episode) invalidate(PaymentSessionEngine.Reason.AUTH_FAILED); }
                 public void canceled() { authenticationOwned = false; if (active == episode) invalidate(PaymentSessionEngine.Reason.USER_CANCEL); }
                 public void inputNotReady() {
@@ -487,22 +487,36 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         }
     }
 
-    private void authorized(Episode episode, PaymentSessionEngine.Authentication authentication, Cipher cipher) {
+    private void authorized(Episode episode, PaymentSessionEngine.Authentication authentication, Cipher cipher, int attempt) {
+        if (closed || enrollment || active != episode || cipher != episode.cipher
+                || episode.engine.state() != PaymentSessionEngine.State.AUTHENTICATING) return;
         char[] password = null;
+        boolean deferred = false;
         try {
-            if (closed || enrollment || active != episode || cipher != episode.cipher) return;
-            authorizationAt = SystemClock.elapsedRealtime();
+            if (attempt == 0) authorizationAt = SystemClock.elapsedRealtime();
+            else if (!bridge.leaseValid() || SystemClock.elapsedRealtime() >= authentication.deadline) {
+                invalidate(bridge.leaseValid() ? PaymentSessionEngine.Reason.TIMEOUT : PaymentSessionEngine.Reason.WINDOW_CHANGED);
+                return;
+            }
             authorizationStage = "snapshot";
             PaymentSnapshot original = episode.snapshot;
             PaymentSnapshot current = captureFresh(authentication.window, false);
             PaymentSnapshot previous = null;
-            for (int retry = 0; retry < 2 && !original.stableWith(current); retry++) {
+            for (int retry = attempt; retry < 2 && !original.stableWith(current); retry++) {
                 if (current != null && (!authentication.window.equals(current.window)
                         || authentication.credentialVersion != current.credentialVersion)) break;
                 if (previous != null && previous.stillCoversControlCenters(current)
                         && previous.capturedAt < current.capturedAt) break;
                 previous = original.canRefreshAfterAuthentication(current) ? current : null;
                 logSnapshotDifference("FP320-CAP-POSTAUTH", "resample", original, current);
+                // QQ can expose only the closing prompt for several frames after success.
+                if (current == null && snapshots.waitForQqKeyboard(authentication.window)) {
+                    int next = retry + 1;
+                    deferred = handler.postDelayed(() -> authorized(episode, authentication, cipher, next),
+                            PaymentSnapshots.CAPTURE_RETRY_INTERVAL_MS);
+                    if (deferred) return;
+                    break;
+                }
                 current = captureFresh(authentication.window, false);
             }
             if (!episode.engine.authenticated(authentication, previous, current, SystemClock.elapsedRealtime())) {
@@ -570,7 +584,10 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
                     + " error=" + failure.getClass().getSimpleName());
             invalidate(PaymentSessionEngine.Reason.INPUT_FAILED);
         }
-        finally { if (password != null) Arrays.fill(password, '\0'); episode.cipher = null; episode.record = null; }
+        finally {
+            if (password != null) Arrays.fill(password, '\0');
+            if (!deferred) { episode.cipher = null; episode.record = null; }
+        }
     }
 
     private static boolean android13FlybirdKeypad(PaymentSnapshot snapshot) {
