@@ -909,11 +909,11 @@ final class PaymentSnapshots implements AutoCloseable {
         long revision = identity.equals(lastInput) ? inputRevision : inputRevision + 1;
         PaymentSnapshot.InputState state = length < 0 ? PaymentSnapshot.InputState.UNKNOWN
                 : length == 0 ? PaymentSnapshot.InputState.EMPTY : PaymentSnapshot.InputState.NONEMPTY;
+        boolean conservative = length < 0 && (PaymentResourceAnchors.unionPay(target) || legacyWeChat(target.identity));
         PaymentSnapshot result = new PaymentSnapshot(target.identity, container, SystemClock.elapsedRealtime(), revision,
                 credentialVersion, state, keys, target.frame.height() > target.frame.width(), false, length,
                 editable ? PaymentSnapshot.KeyCadence.EDITABLE
-                        : length < 0 && PaymentResourceAnchors.unionPay(target)
-                        ? PaymentSnapshot.KeyCadence.CONSERVATIVE : PaymentSnapshot.KeyCadence.VERIFIED_NATIVE,
+                        : conservative ? PaymentSnapshot.KeyCadence.CONSERVATIVE : PaymentSnapshot.KeyCadence.VERIFIED_NATIVE,
                 bounds(container, keyboard), confirmation, backspace, inputId != null);
         lastInput = identity;
         inputRevision = revision;
@@ -927,6 +927,11 @@ final class PaymentSnapshots implements AutoCloseable {
         keyCount = keys.size();
         learnedAnchors = snapshot.getStringArray("controlAnchors");
         return result;
+    }
+
+    static boolean legacyWeChat(WindowIdentity window) {
+        int sdk = android.os.Build.VERSION.SDK_INT;
+        return sdk >= 26 && sdk <= 27 && "com.tencent.mm".equals(window.packageName);
     }
 
     private static PaymentSnapshot.Key bounds(String id, Rect area) {

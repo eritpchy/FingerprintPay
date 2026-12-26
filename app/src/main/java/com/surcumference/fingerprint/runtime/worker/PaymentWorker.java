@@ -20,6 +20,7 @@ import org.json.JSONObject;
 
 final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
     private static final long SELECTOR_WATCH_MS = 2000;
+    private static final long LEGACY_WECHAT_DELAY_MS = 2_000;
     private final Context context;
     private final Handler handler;
     private final WorkerIdentity owner;
@@ -488,25 +489,65 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
     }
 
     private void authorized(Episode episode, PaymentSessionEngine.Authentication authentication, Cipher cipher, int attempt) {
+        if (attempt == 0) {
+            if (closed || enrollment || active != episode || cipher != episode.cipher
+                    || episode.engine.state() != PaymentSessionEngine.State.AUTHENTICATING) return;
+            authorizationAt = SystemClock.elapsedRealtime();
+            if (PaymentSnapshots.legacyWeChat(authentication.window)) {
+                // Capture after the diagnostic delay to keep both samples fresh.
+                authorizationStage = "keyboard-delay";
+                if (!handler.postDelayed(() -> authorized(episode, authentication, cipher, 0, null),
+                        LEGACY_WECHAT_DELAY_MS)) invalidate(PaymentSessionEngine.Reason.TIMEOUT);
+                return;
+            }
+        }
+        authorized(episode, authentication, cipher, attempt, null);
+    }
+
+    private void authorized(Episode episode, PaymentSessionEngine.Authentication authentication, Cipher cipher,
+                            int attempt, PaymentSnapshot first) {
         if (closed || enrollment || active != episode || cipher != episode.cipher
                 || episode.engine.state() != PaymentSessionEngine.State.AUTHENTICATING) return;
         char[] password = null;
         boolean deferred = false;
         try {
-            if (attempt == 0) authorizationAt = SystemClock.elapsedRealtime();
-            else if (!bridge.leaseValid() || SystemClock.elapsedRealtime() >= authentication.deadline) {
+            if ((attempt > 0 || PaymentSnapshots.legacyWeChat(authentication.window))
+                    && (!bridge.leaseValid() || SystemClock.elapsedRealtime() >= authentication.deadline)) {
                 invalidate(bridge.leaseValid() ? PaymentSessionEngine.Reason.TIMEOUT : PaymentSessionEngine.Reason.WINDOW_CHANGED);
                 return;
             }
             authorizationStage = "snapshot";
             PaymentSnapshot original = episode.snapshot;
             PaymentSnapshot current = captureFresh(authentication.window, false);
-            PaymentSnapshot previous = null;
-            for (int retry = attempt; retry < 2 && !original.stableWith(current); retry++) {
+            PaymentSnapshot previous = first;
+            for (int retry = attempt; ; retry++) {
                 if (current != null && (!authentication.window.equals(current.window)
                         || authentication.credentialVersion != current.credentialVersion)) break;
-                if (previous != null && previous.stillCoversControlCenters(current)
-                        && previous.capturedAt < current.capturedAt) break;
+                // Android 8 can expose all ten keys before the WeChat input field is available.
+                if (first != null || needsKeyboardCheck(original) || needsKeyboardCheck(current)) {
+                    if (current != null && (current.input == PaymentSnapshot.InputState.NONEMPTY
+                            || !original.canRefreshAfterAuthentication(current))) {
+                        invalidate(PaymentSessionEngine.Reason.INVALID_SNAPSHOT);
+                        return;
+                    }
+                    if (first != null && first.stillCoversControlCenters(current)
+                            && current.capturedAt - first.capturedAt >= PaymentSessionEngine.SAMPLE_INTERVAL_MS
+                            && SystemClock.elapsedRealtime() - first.capturedAt <= PaymentSessionEngine.MAX_SNAPSHOT_AGE_MS) {
+                        Log.i("FingerprintPay", "FP320-CAP-POSTAUTH app=com.tencent.mm keyboardStable=true"
+                                + " inputIdentified=" + current.inputIdentified + " cadence=" + current.cadence);
+                        break;
+                    }
+                    if (retry < 2) {
+                        int next = retry + 1;
+                        PaymentSnapshot sample = current;
+                        deferred = handler.postDelayed(() -> authorized(episode, authentication, cipher, next, sample),
+                                PaymentSessionEngine.SAMPLE_INTERVAL_MS);
+                    }
+                    if (!deferred) invalidate(PaymentSessionEngine.Reason.INVALID_SNAPSHOT);
+                    return;
+                }
+                if (retry >= 2 || original.stableWith(current) || previous != null
+                        && previous.stillCoversControlCenters(current) && previous.capturedAt < current.capturedAt) break;
                 previous = original.canRefreshAfterAuthentication(current) ? current : null;
                 logSnapshotDifference("FP320-CAP-POSTAUTH", "resample", original, current);
                 // QQ can expose only the closing prompt for several frames after success.
@@ -588,6 +629,12 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             if (password != null) Arrays.fill(password, '\0');
             if (!deferred) { episode.cipher = null; episode.record = null; }
         }
+    }
+
+    private static boolean needsKeyboardCheck(PaymentSnapshot snapshot) {
+        return snapshot != null && PaymentSnapshots.legacyWeChat(snapshot.window)
+                && snapshot.cadence == PaymentSnapshot.KeyCadence.CONSERVATIVE
+                && snapshot.input == PaymentSnapshot.InputState.UNKNOWN && snapshot.keys.size() == 10;
     }
 
     private static boolean android13FlybirdKeypad(PaymentSnapshot snapshot) {

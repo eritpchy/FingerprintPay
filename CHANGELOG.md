@@ -1,6 +1,11 @@
 # Changelog
 
-最新稳定版为 [v7.1.1](https://github.com/eritpchy/FingerprintPay/releases/tag/7.1.1-ci)。8.0.9 为 CI 预览版。
+最新稳定版为 [v7.1.1](https://github.com/eritpchy/FingerprintPay/releases/tag/7.1.1-ci)。8.1.0 为 CI 调试版。
+
+### v8.1.0 调试版 (2026-12-26)
+
+- Android 8.0 和 8.1 上的微信支付在指纹验证通过后额外等待 2 秒，再检查键盘并输入，用于排查验证后未输入的问题。
+- 微信支付密码框状态未知时，在上述系统上再次核对键位并放慢按键速度。
 
 ### v8.0.9 预览版 (2026-12-26)
 
