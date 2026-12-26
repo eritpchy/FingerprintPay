@@ -1,6 +1,12 @@
 # Changelog
 
-最新稳定版为 [v7.1.1](https://github.com/eritpchy/FingerprintPay/releases/tag/7.1.1-ci)。[v8.0.0](https://github.com/eritpchy/FingerprintPay/releases/tag/8.0.0-ci-202) 为 CI 预览版。
+最新稳定版为 [v7.1.1](https://github.com/eritpchy/FingerprintPay/releases/tag/7.1.1-ci)。8.0.9 为 CI 预览版。
+
+### v8.0.9 预览版 (2026-12-26)
+
+- 修复云闪付 10.4.0 首次换卡或切换优惠后，返回支付密码页有时不再弹出指纹验证的问题。
+- 改善微信小程序支付键盘识别，切换付款方式返回后可再次验证指纹。
+- 兼容部分系统将应用安装时间报告为 0 的情况。单个应用的配置异常不再影响其他应用。
 
 ### v8.0.8 (2026-12-07)
 
