@@ -17,7 +17,7 @@ public final class SharedPasswordRecord {
             String application = value.getString(0);
             if (value.length() != 5 || !ConfigContract.PACKAGES.contains(application)
                     || application.compareTo(previous) <= 0 || value.getLong(1) <= 0
-                    || value.getInt(2) < 10000 || value.getLong(3) <= 0)
+                    || value.getInt(2) < 10000 || value.getLong(3) < 0)
                 throw new SecurityException("Invalid shared credential member");
             previous = application;
             JSONArray signers = value.getJSONArray(4);

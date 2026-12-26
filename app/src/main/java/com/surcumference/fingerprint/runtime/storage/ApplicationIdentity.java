@@ -18,7 +18,7 @@ final class ApplicationIdentity {
         Signature[] signatures = Build.VERSION.SDK_INT >= 28 && info.signingInfo != null
                 ? info.signingInfo.getApkContentsSigners() : info.signatures;
         if (info.applicationInfo == null || info.applicationInfo.uid / 100000 != android.os.Process.myUid() / 100000
-                || signatures == null || signatures.length == 0 || info.firstInstallTime <= 0)
+                || signatures == null || signatures.length == 0 || info.firstInstallTime < 0)
             throw new SecurityException("Application identity unavailable");
         ArrayList<String> hashes = new ArrayList<>();
         for (Signature signature : signatures) {
