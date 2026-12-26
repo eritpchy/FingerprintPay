@@ -1,5 +1,6 @@
 package com.surcumference.fingerprint.runtime.worker;
 
+import com.surcumference.fingerprint.runtime.bridge.ControlAnchors;
 import com.surcumference.fingerprint.runtime.bridge.WeChatParallelCapture;
 import com.surcumference.fingerprint.runtime.core.JdPaymentAdapter;
 
@@ -15,7 +16,6 @@ final class PaymentResourceAnchors {
             ALIPAY_WIDGETS + "flybird_main_layout", ALIPAY_WIDGETS + "au_num_1", ALIPAY_WIDGETS + "ll_key_area"};
     private static final String[] UNIONPAY = {"edit_pay_pwd", "keyBoard_pay_pwd", "digital_item", "delete_item"};
     private static final String[] JD = {"jp_verifier_secure_pwd_input", "jp_verifier_password_title", "keyboard_buttons"};
-    private static final String UNIONPAY_CASHIER = "com.unionpay.mobile.pay.activity.PayWalletActivity";
 
     private PaymentResourceAnchors() { }
 
@@ -26,9 +26,7 @@ final class PaymentResourceAnchors {
     }
 
     static boolean unionPay(WorkerBridge.Target target) {
-        String pkg = target.identity.packageName;
-        return "com.unionpay".equals(pkg) && (UNIONPAY_CASHIER.equals(target.activity)
-                || (pkg + "/" + UNIONPAY_CASHIER).equals(target.activity));
+        return ControlAnchors.unionPayCashier(target.identity.packageName, target.activity);
     }
 
     static boolean weChatLite(WorkerBridge.Target target) {

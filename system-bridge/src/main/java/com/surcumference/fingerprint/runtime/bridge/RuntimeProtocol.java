@@ -17,6 +17,8 @@ public final class RuntimeProtocol {
     public static final int WECHAT_AUTOFILL = 16, PARALLEL_NATIVE_CAPTURE = 17, ACCESSIBILITY_CAPTURE = 18;
     public static final int CACHED_CAPTURE = 19, CANCEL_CAPTURE_RACE = 20;
     public static final String CAPTURE_RETRY = "captureRetry";
+    public static final String CONTROLS_WITHDRAWN = "controlsWithdrawn";
+    public static final String SELECTING_PAYMENT_METHOD = "selectingPaymentMethod";
     static android.os.Bundle capturePending(String reason) {
         android.os.Bundle result = new android.os.Bundle();
         result.putString(CAPTURE_RETRY, reason);

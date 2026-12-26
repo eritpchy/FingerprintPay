@@ -12,6 +12,20 @@ public final class ControlAnchors {
 
     private ControlAnchors() { }
 
+    public static boolean unionPayCashier(String pkg, String activity) {
+        String cashier = "com.unionpay.mobile.pay.activity.PayWalletActivity";
+        return "com.unionpay".equals(pkg) && (cashier.equals(activity) || ("com.unionpay/" + cashier).equals(activity));
+    }
+
+    public static boolean isSelector(String title) {
+        return "选择付款方式".equals(title) || "選擇付款方式".equals(title) || "Select payment method".equals(title)
+                || "请选择优惠".equals(title) || "請選擇優惠".equals(title) || "Select discount".equals(title);
+    }
+
+    public static boolean unionPaySelector(String title) {
+        return isSelector(title) || "优惠信息".equals(title) || "優惠資訊".equals(title);
+    }
+
     public static boolean backspace(String id) {
         return "tenpay_keyboard_d".equals(id) || "au_key_delete".equals(id) || "key_del".equals(id)
                 || "delete_item".equals(id) || "delete_key".equals(id);

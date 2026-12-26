@@ -1,16 +1,16 @@
 package com.surcumference.fingerprint.runtime.core;
 
+import com.surcumference.fingerprint.runtime.bridge.ControlAnchors;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
 final class UnionPayKeyboard {
-    private static final String CASHIER = "com.unionpay.mobile.pay.activity.PayWalletActivity";
     private UnionPayKeyboard() { }
 
     static boolean supports(long version, String activity) {
-        return version == 3721 && (CASHIER.equals(activity) || ("com.unionpay/" + CASHIER).equals(activity));
+        return (version == 3721 || version == 4670) && ControlAnchors.unionPayCashier("com.unionpay", activity);
     }
 
     static boolean selectingPaymentMethod(ViewTree tree) {
@@ -64,6 +64,7 @@ final class UnionPayKeyboard {
             }
             keys.add(key);
         }
+        if (version == 4670 && (delete == null || inputAmbiguous || input == null || input.bottom > bounds.top)) return null;
         Map<Character, PaymentSnapshot.Key> digits = NumericKeypadLayout.map(keys, bounds, delete);
         String container = !inputAmbiguous && input != null && input.bottom <= bounds.top ? input.view : tree.nodes.get(0).address;
         return digits == null ? null : new PaymentAdapter.Candidate(container, bounds.view, digits,

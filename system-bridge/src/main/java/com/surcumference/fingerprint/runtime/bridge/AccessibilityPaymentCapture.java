@@ -100,6 +100,9 @@ final class AccessibilityPaymentCapture {
         String reason = "NO_ACTIVITY";
         long started = SystemClock.elapsedRealtime(), traversalStarted = -1;
         String path = anchors == null ? "ACCESSIBILITY" : "CACHED";
+        boolean prefetchLiteAnchors = anchors != null && android.os.Build.VERSION.SDK_INT >= 33
+                && WeChatParallelCapture.PACKAGE.equals(target.packageName)
+                && WeChatParallelCapture.litePayment(target.activity);
         boolean retryableRoot = anchors != null && (target.packageName.equals("com.tencent.mobileqq")
                 || target.packageName.equals("com.unionpay") || target.packageName.equals("com.jingdong.app.mall"));
         try {
@@ -122,15 +125,18 @@ final class AccessibilityPaymentCapture {
             traversalStarted = SystemClock.elapsedRealtime();
             Log.d("FingerprintPay", "FP320-A11Y-READ-START path=" + path + " connection=" + reader.id
                     + " elapsedRealtimeMs=" + traversalStarted);
-            root = rootOf(reader.id, manager, target, deadline, retryableRoot ? ANCHOR_ROOT_WAIT_MS : ROOT_WAIT_MS, registered);
+            root = rootOf(reader.id, manager, target, deadline, retryableRoot ? ANCHOR_ROOT_WAIT_MS : ROOT_WAIT_MS,
+                    registered, prefetchLiteAnchors);
             if (root == null) {
                 reason = registered[0] ? "ROOT_UNAVAILABLE" : "WINDOW_NOT_REGISTERED";
                 return RuntimeProtocol.capturePending(anchors == null ? reason : "ANCHOR_ROOT_PENDING");
             }
             stage = "tree";
             scan = new Scan(target, root, deadline);
-            if (anchors == null) scan.read(root, null, null, 0);
-            else if (!scan.readAnchors(root, anchors)) {
+            boolean selecting = ControlAnchors.unionPayCashier(target.packageName, target.activity)
+                    && scan.selectingPaymentMethod(root);
+            if (!selecting && anchors == null) scan.read(root, null, null, 0);
+            else if (!selecting && !scan.readAnchors(root, anchors, prefetchLiteAnchors)) {
                 stage = "anchors";
                 reason = "NO_VISIBLE_ANCHOR";
                 return RuntimeProtocol.capturePending(reason);
@@ -138,6 +144,13 @@ final class AccessibilityPaymentCapture {
             if (!activity.equals(windows.activityToken(target))) {
                 reason = "ACTIVITY_CHANGED";
                 return null;
+            }
+            if (selecting) {
+                stage = "payment-methods";
+                reason = null;
+                Bundle observation = new Bundle();
+                observation.putBoolean(RuntimeProtocol.SELECTING_PAYMENT_METHOD, true);
+                return observation;
             }
             Bundle result = scan.result();
             stage = result == null ? "controls" : "complete";
@@ -236,6 +249,7 @@ final class AccessibilityPaymentCapture {
                 + (reason == null ? "" : " reason=" + reason)
                 + (scan == null ? "" : " input=" + (scan.inputId != null) + " lengthKnown=" + (scan.length >= 0)
                 + " mappedKeys=" + (scan.jdVerification ? scan.jdKeys.size() : scan.digits)
+                + (scan.cachedLiteAnchors == null ? "" : " anchorLookup=prefetch matchedAnchors=" + scan.matchedCachedAnchors)
                 + (scan.inputKind == null ? "" : " inputKind=" + scan.inputKind));
         Log.println(reason == null ? Log.DEBUG : Log.INFO, "FingerprintPay", detail);
     }
@@ -400,6 +414,8 @@ final class AccessibilityPaymentCapture {
         int jdDelete = -1;
         Set<String> visitedAnchors;
         Set<String> qqDigitAnchors;
+        Set<String> cachedLiteAnchors;
+        int matchedCachedAnchors;
         int length = -1, digits, visited, editableControls;
         boolean ambiguous, ambiguousInput, ambiguousBackspace, password, longForm;
 
@@ -433,8 +449,11 @@ final class AccessibilityPaymentCapture {
             Rect area = new Rect();
             node.getBoundsInScreen(area);
             String resource = ControlAnchors.qualified(node.getViewIdResourceName(), target.packageName);
-            if (!area.isEmpty() && frame.contains(area) && node.isEnabled())
+            if (!area.isEmpty() && frame.contains(area) && node.isEnabled()
+                    && (cachedLiteAnchors == null || cachedLiteAnchors.contains(resource))) {
+                if (cachedLiteAnchors != null) matchedCachedAnchors++;
                 collect(node, resource, area, parent, parentResource, inKeyboard);
+            }
             int children = node.getChildCount();
             String source = children == 0 ? null : sourceId(node);
             inKeyboard |= jdVerification && resource != null && resource.endsWith(":id/keyboard_buttons")
@@ -452,8 +471,35 @@ final class AccessibilityPaymentCapture {
             return id.equals("tenpay_num_keyboard") || id.equals("keyBoard_pay_pwd");
         }
 
-        boolean readAnchors(AccessibilityNodeInfo root, String[] anchors) throws ReflectiveOperationException {
+        boolean selectingPaymentMethod(AccessibilityNodeInfo root) {
+            // Both sheets replace the keypad. UnionPay 10.4.0 no longer exposes lv_card_list.
+            String id = target.packageName + ":id/tv_title";
+            List<AccessibilityNodeInfo> titles = root.findAccessibilityNodeInfosByViewId(id);
+            try {
+                Rect bounds = new Rect();
+                for (AccessibilityNodeInfo title : titles) {
+                    if (!title.isVisibleToUser() || title.getWindowId() != window || !samePackage(title, target)
+                            || !id.equals(title.getViewIdResourceName()) || title.isEditable() || title.isPassword()) continue;
+                    title.getBoundsInScreen(bounds);
+                    if (bounds.isEmpty() || !frame.contains(bounds)) continue;
+                    CharSequence text = title.getText();
+                    if (text != null && ControlAnchors.unionPaySelector(text.toString().trim())) return true;
+                }
+                return false;
+            } finally {
+                for (AccessibilityNodeInfo title : titles) title.recycle();
+            }
+        }
+
+        boolean readAnchors(AccessibilityNodeInfo root, String[] anchors, boolean prefetched) throws ReflectiveOperationException {
             visitedAnchors = new HashSet<>();
+            if (prefetched) {
+                // Independent ID queries can straddle a keypad rebuild. Use the prefetched
+                // nodes from this window and accept only the requested resource IDs.
+                cachedLiteAnchors = new HashSet<>(Arrays.asList(anchors));
+                read(root, null, null, 0);
+                return matchedCachedAnchors != 0;
+            }
             if (qq) qqDigitAnchors = new HashSet<>(Arrays.asList(anchors));
             String paymentRoot = null;
             if (flybird && anchors.length > 1) {
@@ -716,7 +762,7 @@ final class AccessibilityPaymentCapture {
 
     private static AccessibilityNodeInfo rootOf(int connectionId, Object manager,
                                                 SystemWindowAccess.Window target, long captureDeadline, long rootWait,
-                                                boolean[] registered) throws ReflectiveOperationException {
+                                                boolean[] registered, boolean prefetch) throws ReflectiveOperationException {
         Object lock = Reflection.field(manager, "mLock");
         long deadline = Math.min(captureDeadline, SystemClock.elapsedRealtime() + rootWait);
         do {
@@ -740,7 +786,9 @@ final class AccessibilityPaymentCapture {
                 try {
                     Reflection.call(window, "setId", new Class<?>[]{int.class}, windowId);
                     Reflection.call(window, "setConnectionId", new Class<?>[]{int.class}, connectionId);
-                    AccessibilityNodeInfo root = window.getRoot();
+                    AccessibilityNodeInfo root = prefetch ? window.getRoot(
+                            AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_HYBRID
+                                    | AccessibilityNodeInfo.FLAG_PREFETCH_UNINTERRUPTIBLE) : window.getRoot();
                     if (root != null && root.getWindowId() == windowId && samePackage(root, target)) return root;
                     if (root != null) root.recycle();
                 } finally { window.recycle(); }

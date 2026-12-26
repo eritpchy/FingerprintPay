@@ -32,6 +32,7 @@ final class PaymentSnapshots implements AutoCloseable {
     private static final CaptureProvider ACCESSIBILITY = new AccessibilityCapture();
     private static final CaptureProvider CACHED = new CachedCapture();
     private static final CaptureProvider[] PROVIDERS = {CACHED, NATIVE, AUTOFILL, ACCESSIBILITY};
+    private static final PaymentPresentation NO_CONTROLS = new PaymentPresentation(Collections.emptySet());
     private static final long CAPTURE_RETRY_INTERVAL_MS = 200;
     private final Map<IBinder, EnumMap<CapturePath, CaptureRetries>> captureRetries = new HashMap<>();
     private final WindowCapture capture;
@@ -141,38 +142,43 @@ final class PaymentSnapshots implements AutoCloseable {
     }
 
     Probe probe(WorkerBridge.Target target, long credentialVersion) throws Exception {
-        if (!NATIVE.supports(target)) {
-            long started = SystemClock.elapsedRealtime();
-            PaymentSnapshot snapshot = read(target, appVersion, credentialVersion);
-            binaryMillis = probeMillis = SystemClock.elapsedRealtime() - started;
-            selectorMillis = 0;
-            if (snapshot == null) throw new IOException("Enabled capture paths returned no snapshot");
-            return new Probe(presentation, false, true, snapshot);
-        }
+        // A focus change can advance the generation while the selector is visible.
+        boolean unionPay = PaymentResourceAnchors.unionPay(target);
         CaptureProvider selected = target.identity.equals(parallelWindow) ? parallelPath : null;
-        if (selected == ACCESSIBILITY || selected == CACHED || selected == AUTOFILL) {
-            long started = SystemClock.elapsedRealtime();
-            PaymentSnapshots branch = fork();
+        if (unionPay && selected == null) {
+            if (CACHED.supports(target)) selected = CACHED;
+            else if (ACCESSIBILITY.supports(target)) selected = ACCESSIBILITY;
+        }
+        boolean nativeAvailable = NATIVE.supports(target);
+        boolean pinned = selected != null && selected != NATIVE
+                && (nativeAvailable || cachedAutofill || unionPay);
+        if (!pinned && nativeAvailable) return probeNative(target, credentialVersion, false);
+
+        long started = SystemClock.elapsedRealtime();
+        PaymentSnapshots branch = pinned ? fork() : this;
+        PaymentSnapshot snapshot;
+        if (pinned) {
             CaptureResult current = captureCandidate(branch, target, appVersion, credentialVersion, false,
                     selected, captureAttempt.incrementAndGet());
-            if (current != null) {
-                deferredWatchFallback = false;
-                binaryMillis = probeMillis = SystemClock.elapsedRealtime() - started;
-                selectorMillis = 0;
-                return new Probe(branch.presentation, false, true, current.snapshot);
-            }
-            if (selected == CACHED && paymentPresentation != null && anchorPending(branch.failure)
-                    && !deferredWatchFallback && currentWindow(target)) {
-                deferredWatchFallback = true;
-                binaryMillis = probeMillis = SystemClock.elapsedRealtime() - started;
-                selectorMillis = 0;
-                return new Probe(paymentPresentation, false, false);
-            }
-            deferredWatchFallback = false;
-            Probe original = probeNative(target, credentialVersion, true);
-            return original.payment && !original.selecting ? new Probe(paymentPresentation, false, true) : original;
+            snapshot = current == null ? null : current.snapshot;
+        } else {
+            snapshot = read(target, appVersion, credentialVersion);
         }
-        return probeNative(target, credentialVersion, false);
+        binaryMillis = probeMillis = SystemClock.elapsedRealtime() - started;
+        selectorMillis = 0;
+        if (snapshot != null || (pinned && branch.presentation == NO_CONTROLS && currentWindow(target))) {
+            deferredWatchFallback = false;
+            return new Probe(branch.presentation, branch.capturedPaymentMethodList(), snapshot != null, snapshot);
+        }
+        if (!nativeAvailable) throw new IOException("Enabled capture paths returned no snapshot");
+        if (selected == CACHED && paymentPresentation != null && anchorPending(branch.failure)
+                && !deferredWatchFallback && currentWindow(target)) {
+            deferredWatchFallback = true;
+            return new Probe(paymentPresentation, false, false);
+        }
+        deferredWatchFallback = false;
+        Probe original = probeNative(target, credentialVersion, true);
+        return original.payment && !original.selecting ? new Probe(paymentPresentation, false, true) : original;
     }
 
     private Probe probeNative(WorkerBridge.Target target, long credentialVersion, boolean parallel) throws Exception {
@@ -196,8 +202,7 @@ final class PaymentSnapshots implements AutoCloseable {
             binaryMillis = SystemClock.elapsedRealtime() - started;
             PaymentAdapter.Candidate candidate = adapter.recognize(target.identity.packageName, appVersion,
                     target.activity, tree, Collections.emptyMap());
-            boolean selectingMethod = NativePaymentAdapter.selectingPaymentMethod(target.identity.packageName, appVersion,
-                    target.activity, tree);
+            boolean selectingMethod = nativeSelector(target, tree, format == 1 ? encoded : null, parallel);
             boolean unionPayNative = "com.unionpay".equals(target.identity.packageName)
                     && candidate != null && candidate.stableIds;
             if (current.sameStructure(paymentPresentation) || unionPayNative || selectingMethod) selectors = Collections.emptySet();
@@ -216,6 +221,22 @@ final class PaymentSnapshots implements AutoCloseable {
             probeMillis = SystemClock.elapsedRealtime() - started;
             if (encoded != null) Arrays.fill(encoded, (byte) 0);
             if (text != null && text != encoded) Arrays.fill(text, (byte) 0);
+        }
+    }
+
+    private boolean nativeSelector(WorkerBridge.Target target, ViewTree tree, byte[] text, boolean parallel) throws Exception {
+        if (NativePaymentAdapter.selectingPaymentMethod(target.identity.packageName, appVersion, target.activity, tree))
+            return true;
+        if (!PaymentResourceAnchors.unionPay(target)) return false;
+        String title = PaymentPresentation.unionPaySheetTitle(tree);
+        if (title == null) return false;
+        // Binary exports omit text. Read it only for a visible title without the keypad.
+        if (text != null) return PaymentPresentation.unionPaySelector(text, title);
+        byte[] labels = captureTimed(target, 1, parallel);
+        try {
+            return PaymentPresentation.unionPaySelector(labels, title);
+        } finally {
+            Arrays.fill(labels, (byte) 0);
         }
     }
 
@@ -291,7 +312,7 @@ final class PaymentSnapshots implements AutoCloseable {
             TextViewDecoder.Snapshot exported = format == 1 ? TextViewDecoder.inspect(encoded, target.frame.left, target.frame.top) : null;
             ViewTree tree = exported == null ? EncodedViewDecoder.decode(encoded) : exported.tree;
             presentation = new PaymentPresentation(tree);
-            if (NativePaymentAdapter.selectingPaymentMethod(target.identity.packageName, appVersion, target.activity, tree)) {
+            if (nativeSelector(target, tree, text, parallel)) {
                 stage = "payment-methods";
                 report(target, "SELECTING", started, null);
                 return null;
@@ -407,7 +428,7 @@ final class PaymentSnapshots implements AutoCloseable {
                 for (String[] anchors : state.cache.lookup(target, version)) {
                     PaymentSnapshot snapshot = state.readAnchored(target, version, credentialVersion, confirming, anchors);
                     if (snapshot != null) return snapshot;
-                    if (anchorPending(state.failure)) return null;
+                    if (state.presentation == NO_CONTROLS || anchorPending(state.failure)) return null;
                 }
             }
             if (builtIn.length != 0) return state.readBuiltIn(target, version, credentialVersion, confirming, builtIn);
@@ -435,8 +456,12 @@ final class PaymentSnapshots implements AutoCloseable {
                                          boolean confirming, String[] anchors) throws Exception {
         if (!currentWindow(target)) return null;
         appVersion = version;
-        return structuredSnapshot(target, credentialVersion, bridge.cachedControls(target, anchors, captureRace),
-                CapturePath.CACHED, confirming);
+        Bundle controls = bridge.cachedControls(target, anchors, captureRace);
+        boolean autofill = controls != null && controls.getBoolean("validatedAnchors");
+        PaymentSnapshot snapshot = structuredSnapshot(target, credentialVersion, controls,
+                autofill ? CapturePath.AUTOFILL : CapturePath.CACHED, confirming);
+        cachedAutofill = autofill && snapshot != null;
+        return snapshot;
     }
 
     private void learn(WorkerBridge.Target target, long version, String[] anchors) {
@@ -516,7 +541,9 @@ final class PaymentSnapshots implements AutoCloseable {
             else if (!snapshot.window.equals(target.identity) || !currentWindow(target)) reason = "WINDOW_CHANGED";
             else if (!fresh(snapshot)) reason = "STALE_SNAPSHOT";
             else valid = true;
-            return valid ? new CaptureResult(branch, snapshot, provider) : null;
+            boolean selector = snapshot == null && branch.capturedPaymentMethodList()
+                    && PaymentResourceAnchors.unionPay(target) && currentWindow(target);
+            return valid || selector ? new CaptureResult(branch, snapshot, provider) : null;
         } catch (Exception error) {
             reason = error.getClass().getSimpleName();
             throw error;
@@ -552,8 +579,9 @@ final class PaymentSnapshots implements AutoCloseable {
                 + " elapsedMs=" + (SystemClock.elapsedRealtime() - started) + " valid=" + valid + detail);
     }
 
-    private boolean isCurrent(WorkerBridge.Target target, PaymentSnapshot snapshot) {
-        return currentWindow(target) && fresh(snapshot);
+    private boolean isCurrent(WorkerBridge.Target target, CaptureResult result) {
+        return result != null && currentWindow(target)
+                && (result.snapshot != null ? fresh(result.snapshot) : result.branch.capturedPaymentMethodList());
     }
 
     private boolean currentWindow(WorkerBridge.Target target) {
@@ -570,31 +598,35 @@ final class PaymentSnapshots implements AutoCloseable {
         boolean pinned = target.identity.equals(parallelWindow);
         // Before password delivery, validate the same provider's control identities.
         CaptureResult result;
-        if (AUTOFILL.supports(target) && !NATIVE.supports(target) && !ACCESSIBILITY.supports(target)
-                && !hasControlAnchors(target, version)) {
-            PaymentSnapshots branch = fork();
-            result = captureCandidate(branch, target, version, credentialVersion, confirming, AUTOFILL, captureAttempt.incrementAndGet());
-            boolean current = result != null && isCurrent(target, result.snapshot);
-            String outcome = branch.failure;
-            if ("none".equals(outcome)) outcome = current ? "READY" : "WINDOW_CHANGED";
-            if (!current) {
-                stage = "autofill-unavailable";
-                failure = outcome;
-                inputState = "UNKNOWN";
-                keyCount = captureBytes = 0;
-                duration = captureMillis = SystemClock.elapsedRealtime() - started;
-                parseMillis = 0;
-                return null;
-            }
+        boolean unionPay = PaymentResourceAnchors.unionPay(target);
+        if (unionPay && capturedPaymentMethodList()) stage = "capture";
+        PaymentSnapshots direct = null;
+        if (!NATIVE.supports(target) && !ACCESSIBILITY.supports(target)
+                && (unionPay && CACHED.supports(target) || AUTOFILL.supports(target) && !hasControlAnchors(target, version))) {
+            direct = fork();
+            result = captureCandidate(direct, target, version, credentialVersion, confirming,
+                    unionPay ? CACHED : AUTOFILL, captureAttempt.incrementAndGet());
         } else {
             result = race(target, version, credentialVersion, confirming, pinned ? parallelPath : null);
-            if (result == null || !isCurrent(target, result.snapshot)) return null;
+        }
+        // A validated list can end an episode, but cannot pin a provider or authorize input.
+        if (!isCurrent(target, result) || result.snapshot == null) {
+            PaymentSnapshots observed = result == null ? direct : result.branch;
+            if (observed == null) return null;
+            stage = unionPay && currentWindow(target) ? observed.stage : "autofill-unavailable";
+            failure = "none".equals(observed.failure) ? "WINDOW_CHANGED" : observed.failure;
+            inputState = "UNKNOWN";
+            keyCount = captureBytes = 0;
+            duration = captureMillis = SystemClock.elapsedRealtime() - started;
+            parseMillis = 0;
+            return null;
         }
 
         parallelWindow = target.identity;
         parallelPath = result.provider;
         appVersion = version;
         PaymentSnapshots branch = result.branch;
+        cachedAutofill = result.provider == CACHED && branch.cachedAutofill;
         if (result.provider != CACHED || branch.builtInAnchors) learn(target, version, branch.learnedAnchors);
         lastInput = branch.lastInput;
         inputRevision = branch.inputRevision;
@@ -610,14 +642,16 @@ final class PaymentSnapshots implements AutoCloseable {
         duration = SystemClock.elapsedRealtime() - started;
         parseMillis = Math.max(0, duration - captureMillis);
         if (!pinned) Log.i("FingerprintPay", "FP320-PARALLEL-READY path="
-                + (branch.cachedAutofill ? "CACHED transport=AUTOFILL" : result.provider.path()) + " elapsedMs=" + duration
+                + (branch.cachedAutofill && result.provider == AUTOFILL ? "CACHED transport=AUTOFILL" : result.provider.path())
+                + " elapsedMs=" + duration
                 + branch.anchorSource(result.provider.path()));
         return result.snapshot;
     }
 
     private String anchorSource(CapturePath path) {
+        if (path == CapturePath.CACHED) return (cachedAutofill ? " transport=AUTOFILL" : "")
+                + (builtInAnchors ? " anchors=builtin" : " anchors=learned");
         if (cachedAutofill) return " cacheAnchors=true anchors=learned";
-        if (path == CapturePath.CACHED) return builtInAnchors ? " anchors=builtin" : " anchors=learned";
         return "";
     }
 
@@ -671,7 +705,7 @@ final class PaymentSnapshots implements AutoCloseable {
                 CaptureProvider provider = pending.remove(finished);
                 try {
                     CaptureResult candidate = finished.get();
-                    if (candidate != null && isCurrent(target, candidate.snapshot)) {
+                    if (isCurrent(target, candidate)) {
                         Log.i("FingerprintPay", "FP320-RACE-WINNER attempt=" + attempt + " path=" + candidate.provider.path()
                                 + " pending=" + pending.size());
                         return candidate;
@@ -810,6 +844,13 @@ final class PaymentSnapshots implements AutoCloseable {
                                                 CapturePath path, boolean confirming) {
         failure = snapshot == null ? "NO_SNAPSHOT" : "INVALID_SNAPSHOT";
         if (snapshot == null) return null;
+        boolean selecting = snapshot.getBoolean(RuntimeProtocol.SELECTING_PAYMENT_METHOD);
+        if (selecting || snapshot.getBoolean(RuntimeProtocol.CONTROLS_WITHDRAWN)) {
+            presentation = NO_CONTROLS;
+            stage = selecting ? "payment-methods" : "controls-withdrawn";
+            failure = selecting ? "SELECTING" : "CONTROLS_WITHDRAWN";
+            return null;
+        }
         if (snapshot.containsKey(RuntimeProtocol.CAPTURE_RETRY)) {
             stage = "accessibility-window";
             failure = snapshot.getString(RuntimeProtocol.CAPTURE_RETRY);

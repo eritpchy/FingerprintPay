@@ -19,6 +19,7 @@ import javax.crypto.Cipher;
 import org.json.JSONObject;
 
 final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
+    private static final long SELECTOR_WATCH_MS = 2000;
     private final Context context;
     private final Handler handler;
     private final WorkerIdentity owner;
@@ -64,6 +65,7 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         boolean ended;
         int probeFailures;
         long missingSince = -1;
+        long selectorWatchUntil;
         Episode(WorkerBridge.Target target) { this.target = target; }
     }
 
@@ -120,16 +122,21 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             observedMethodList = null;
             observation.windowChanged(null); return;
         }
+        boolean resumed = watchTarget == null || !watchTarget.identity.equals(target.identity);
         if (watchTarget != null) watchTarget = target;
         if (active != null && active.target.identity.equals(target.identity) && busy(active)) return;
         Episode existing = episodes.get(target.token);
-        if (existing != null && existing.attempted && !existing.ended) {
+        boolean unionPay = PaymentResourceAnchors.unionPay(target);
+        if (existing != null && existing.attempted && (!existing.ended || unionPay)) {
             if (active == existing && busy(existing)) invalidate(PaymentSessionEngine.Reason.WINDOW_CHANGED);
             if (active == null) Log.i("FingerprintPay", "FP320-WINDOW-ATTEMPT_RETAINED app=" + target.identity.packageName);
+            boolean resumeWatch = resumed && unionPay;
+            if (resumeWatch && sampling) observation.windowChanged(null);
             active = existing;
             watchTarget = target;
             sampling = false;
-            scheduleWatch();
+            if (resumeWatch) startSelectorWatch(existing);
+            scheduleWatch(resumeWatch);
             return;
         }
         sampling = true; handler.removeCallbacks(watch);
@@ -142,11 +149,24 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
                 || state == PaymentSessionEngine.State.INPUTTING || state == PaymentSessionEngine.State.CONFIRMING;
     }
 
-    private void scheduleWatch() {
+    // Brief foreground dialogs can leave less than one normal watch interval to see the list.
+    private void startSelectorWatch(Episode episode) {
+        episode.probeFailures = 0;
+        episode.missingSince = -1;
+        episode.selectorWatchUntil = SystemClock.elapsedRealtime() + SELECTOR_WATCH_MS;
+    }
+
+    private void scheduleWatch() { scheduleWatch(false); }
+
+    private void scheduleWatch(boolean immediate) {
         handler.removeCallbacks(watch);
         if (closed || enrollment || sampling || watchTarget == null || input != null) return;
-        if (active != null) handler.postDelayed(watch, snapshots.watchDelayMillis(!active.ended && active.missingSince >= 0, active.ended));
-        else if (watchTarget.identity.equals(observedMethodList)) handler.postDelayed(watch, 750);
+        if (active != null) {
+            long delay = snapshots.watchDelayMillis(!active.ended && active.missingSince >= 0, active.ended);
+            if (SystemClock.elapsedRealtime() < active.selectorWatchUntil)
+                delay = Math.min(delay, PaymentSessionEngine.SAMPLE_INTERVAL_MS);
+            handler.postDelayed(watch, immediate ? 0 : delay);
+        } else if (watchTarget.identity.equals(observedMethodList)) handler.postDelayed(watch, 750);
     }
 
     private void watchPresentation() {
@@ -166,7 +186,8 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
             if (active != null) active.probeFailures = 0;
             scheduleWatch();
         } catch (Exception failure) {
-            if (active == null || ++active.probeFailures >= 3) {
+            if (active == null || ++active.probeFailures >= 3
+                    && (busy(active) || SystemClock.elapsedRealtime() >= active.selectorWatchUntil)) {
                 Log.w("FingerprintPay", "FP320-WATCH-FAILED app=" + target.identity.packageName
                         + " error=" + failure.getClass().getSimpleName());
                 invalidate(PaymentSessionEngine.Reason.INVALID_SNAPSHOT);
@@ -178,13 +199,13 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
     void presentationObserved(WorkerBridge.Target target, PaymentSnapshots.Probe probe, long now) throws Exception {
         Episode episode = active;
         if (episode == null || !episode.target.token.equals(target.token)) return;
-        boolean withdrawn = probe.presentation.withdrawn(episode.controls);
+        // UnionPay providers use different control identities across focus changes.
+        boolean withdrawn = !PaymentResourceAnchors.unionPay(target) && probe.presentation.withdrawn(episode.controls);
         if (withdrawn && episode.missingSince < 0) episode.missingSince = now;
         if (!withdrawn) episode.missingSince = -1;
         if (!episode.ended && (probe.selecting || withdrawn && now - episode.missingSince >= 100)) {
             invalidate(PaymentSessionEngine.Reason.WINDOW_CHANGED);
-            bridge.endEpisode(target);
-            snapshots.endCaptureSession(target.token);
+            endPaymentEpisode(target);
             episode.ended = true;
         }
         if (episode.ended && !probe.selecting && probe.payment) {
@@ -248,10 +269,14 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
     void observePaymentMethodList(WorkerBridge.Target target, boolean selecting) throws Exception {
         if (!selecting) observedMethodList = null;
         else if (active == null && !authenticationOwned && input == null && !target.identity.equals(observedMethodList)) {
-            bridge.endEpisode(target);
-            snapshots.endCaptureSession(target.token);
+            endPaymentEpisode(target);
             observedMethodList = target.identity;
         }
+    }
+
+    private void endPaymentEpisode(WorkerBridge.Target target) throws Exception {
+        bridge.endEpisode(target);
+        snapshots.endCaptureSession(target.token);
     }
 
     private PaymentSnapshot captureFresh(WindowIdentity window, boolean confirming) throws Exception {
@@ -607,7 +632,11 @@ final class PaymentWorker implements ObservationLoop.Port, AutoCloseable {
         if (reason != PaymentSessionEngine.Reason.WINDOW_CHANGED || active == null || target == null
                 || active.engine.state() != PaymentSessionEngine.State.CREDENTIAL_REQUIRED
                 || !active.target.identity.sameWindow(target.identity)) cancelNotice();
-        if (active != null) active.engine.invalidate(reason);
+        if (active != null) {
+            active.engine.invalidate(reason);
+            if (reason == PaymentSessionEngine.Reason.USER_CANCEL && PaymentResourceAnchors.unionPay(active.target))
+                startSelectorWatch(active);
+        }
         InputController previous = input; input = null;
         if (previous != null) previous.close();
         if (authenticationOwned) { authenticationOwned = false; bridge.cancel(); }

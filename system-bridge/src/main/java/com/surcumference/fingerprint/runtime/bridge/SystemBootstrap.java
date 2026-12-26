@@ -833,6 +833,7 @@ public final class SystemBootstrap extends Binder {
             boolean nativePath = code == RuntimeProtocol.PARALLEL_NATIVE_CAPTURE;
             boolean autofill = code == RuntimeProtocol.WECHAT_AUTOFILL;
             boolean cached = code == RuntimeProtocol.CACHED_CAPTURE;
+            boolean cachedAutofill = false;
             ParcelFileDescriptor destination = null;
             WeChatAutofill.Capture autofillRequest = null;
             CancellationSignal signal = null;
@@ -878,7 +879,9 @@ public final class SystemBootstrap extends Binder {
                             activeCaptures.put(signal, race);
                         }
                     }
-                    if (autofill) {
+                    cachedAutofill = cached && CapturePolicy.cachedLiteAutofillEnabled(
+                            window.packageName, window.activity, window.displayId, anchors);
+                    if (autofill || cachedAutofill) {
                         autofillRequest = new WeChatAutofill.Capture(windows, window, generation, anchors);
                         if (!autofillCapture.compareAndSet(null, autofillRequest))
                             throw new IllegalStateException("Autofill capture already pending");
@@ -891,7 +894,8 @@ public final class SystemBootstrap extends Binder {
                 if (signal != null) signal.throwIfCanceled();
                 started = SystemClock.elapsedRealtime();
                 android.util.Log.d("FingerprintPay", "FP320-HOST-CAPTURE-START path=" + path
-                        + " elapsedRealtimeMs=" + started + " race=" + race);
+                        + " elapsedRealtimeMs=" + started + " race=" + race
+                        + (cachedAutofill ? " transport=AUTOFILL" : ""));
                 int size = 0;
                 android.os.Bundle structure = null;
                 if (nativePath) {
@@ -899,8 +903,9 @@ public final class SystemBootstrap extends Binder {
                     try {
                         size = windows.capture(window, channel, ViewDebugChannel.Format.values()[format], destination, signal);
                     } finally { Binder.restoreCallingIdentity(identity); }
-                } else if (autofill) {
+                } else if (autofillRequest != null) {
                     structure = autofillRequest.await();
+                    if (cachedAutofill) structure = WeChatAutofill.cachedControls(structure);
                 } else if (cached) {
                     structure = AccessibilityPaymentCapture.captureAnchors(windows, window, anchors, signal);
                 } else {

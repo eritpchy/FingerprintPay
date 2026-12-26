@@ -20,6 +20,8 @@ import android.view.autofill.AutofillValue;
 import com.surcumference.fingerprint.bridge.BuildConfig;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -43,6 +45,24 @@ public final class WeChatAutofill {
             new SynchronousQueue<>(), task -> new Thread(task, "FingerprintPay-autofill"));
 
     private WeChatAutofill() { }
+
+    static boolean hasLiteKeyAnchors(String[] anchors) {
+        if (anchors == null || anchors.length < 10) return false;
+        List<String> names = Arrays.asList(anchors);
+        for (int digit = 0; digit < 10; digit++)
+            if (!names.contains(PACKAGE + ":id/" + KEY_PREFIX + digit)) return false;
+        return true;
+    }
+
+    static Bundle cachedControls(Bundle result) {
+        if (result != null && result.getBoolean("validatedAnchors")) return result;
+        if (result == null || !result.getBoolean(RuntimeProtocol.CONTROLS_WITHDRAWN))
+            return RuntimeProtocol.capturePending("INCOMPLETE_CONTROLS");
+        // A withdrawn keypad carries no controls that could authorize input.
+        Bundle observation = new Bundle();
+        observation.putBoolean(RuntimeProtocol.CONTROLS_WITHDRAWN, true);
+        return observation;
+    }
 
     static final class Capture {
         final SystemWindowAccess.Window target;
@@ -185,8 +205,8 @@ public final class WeChatAutofill {
             }
             result = summary.result();
             if (result == null) result = summary.incomplete();
-            else if (litePayment && anchors != null && java.util.Arrays.asList(anchors)
-                    .containsAll(java.util.Arrays.asList(summary.liteResources))) result.putBoolean("validatedAnchors", true);
+            else if (litePayment && anchors != null && Arrays.asList(anchors)
+                    .containsAll(Arrays.asList(summary.liteResources))) result.putBoolean("validatedAnchors", true);
         }
         if (BuildConfig.WECHAT_AUTOFILL_TREE) result.putBundle("paymentGeometry", summary.geometry());
         if (BuildConfig.WECHAT_AUTOFILL_TREE && target.uid / 100000 == 0 && compatibleActivity
@@ -215,6 +235,9 @@ public final class WeChatAutofill {
             progress.step = "controls";
             Log.i("FingerprintPay", "FP320-AUTOFILL-CONTROLS passwordFound=" + result.getBoolean("inputIdentified")
                     + " passwordCandidates=" + summary.candidates.size()
+                    + " visitedNodes=" + summary.visited + " windows=" + summary.window
+                    + " blocked=" + summary.assistBlocked + " liteContent=" + summary.liteContent
+                    + " liteKeyPresent=" + summary.liteKeyPresent
                     + " keyboardFound=" + result.getBoolean("keyboardIdentified")
                     + " mappedKeys=" + result.getInt("mappedKeys") + " missingKeys=" + (10 - result.getInt("mappedKeys"))
                     + " ambiguous=" + result.getBoolean("ambiguous"));
@@ -472,6 +495,7 @@ public final class WeChatAutofill {
         private String inputMatch = "none";
         private int inputLength = -1, visited;
         private boolean ambiguous, ambiguousBackspace;
+        private boolean liteContent, liteKeyPresent, assistBlocked;
 
         Summary(Rect frame, boolean compatibleActivity) {
             this(frame, compatibleActivity, false);
@@ -492,6 +516,12 @@ public final class WeChatAutofill {
             int x = Math.addExact(left, node.getLeft()), y = Math.addExact(top, node.getTop());
             String id = node.getIdEntry();
             String type = node.getClassName();
+            if (liteResources != null) {
+                assistBlocked |= node.isAssistBlocked();
+                liteKeyPresent |= id != null && id.startsWith(KEY_PREFIX);
+                liteContent |= depth > 0 && node.getWidth() > 0 && node.getHeight() > 0
+                        && Rect.intersects(frame, bounds(node, x, y));
+            }
             insidePasswordForm |= type != null && type.endsWith(".EditHintPasswdView");
             if ("tenpay_num_keyboard".equals(id)) {
                 if (keyboard != null) ambiguous = true;
@@ -587,6 +617,9 @@ public final class WeChatAutofill {
             details.putBoolean("inputIdentified", passwordFound);
             details.putBoolean("inputLengthKnown", inputLength >= 0 && inputLength <= 6);
             details.putBoolean("ambiguous", ambiguous);
+            // Autofill may report framework classes for Flutter content. A bare root is inconclusive.
+            if (window == 1 && liteContent && !assistBlocked && !liteKeyPresent && keyboard == null && !ambiguous)
+                details.putBoolean(RuntimeProtocol.CONTROLS_WITHDRAWN, true);
             if (!ambiguous && (keyboardId == null || keys < 10))
                 details.putString(RuntimeProtocol.CAPTURE_RETRY, "INCOMPLETE_CONTROLS");
             return details;
